@@ -25,7 +25,14 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          Get-ChildItem -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          $ref = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "main" } else { "${{ github.ref_name }}" }
+          git clone --depth=1 --branch $ref "https://x-access-token:$env:GITHUB_TOKEN@github.com/${{ github.repository }}.git" .
+          git log -1 --oneline
 
       - name: Resolve release version
         shell: pwsh
