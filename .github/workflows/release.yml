@@ -1,0 +1,105 @@
+name: Release XPods
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 1.0.0 or v1.0.1)'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    name: Build Windows x64 Installer & Portable
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        shell: pwsh
+        run: |
+          $raw = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.version }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          $ver = $raw -replace '^[vV]', ''
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid version '$raw'. Expected X.Y.Z or vX.Y.Z."
+          }
+          $tag = "v$ver"
+          "XPODS_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "XPODS_TAG=$tag"     | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Building XPods $ver (tag $tag)"
+
+      - name: Set up Python 3.11 (for ONNX export & Meson)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Ensure Ninja and Inno Setup 6 are installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Cache prebuilt native DLLs, models, and USBip
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/native/bin
+            .build/deps
+          key: xpods-native-win-x64-v1-${{ hashFiles('native/**') }}
+
+      - name: Build XPods, run tests, and create XPods-Setup.exe
+        shell: powershell
+        run: |
+          .\build.ps1 -Version $env:XPODS_VERSION
+
+      - name: Package portable archive and SHA-256 checksums
+        shell: pwsh
+        run: |
+          $ver = $env:XPODS_VERSION
+          $setup = "dist\XPods-Setup.exe"
+          if (-not (Test-Path $setup)) {
+            throw "Expected installer not found: $setup"
+          }
+          $portableZip = "dist\XPods-v$ver-Portable-x64.zip"
+          Compress-Archive -Path ".build\portable\*" -DestinationPath $portableZip -Force
+          $hashes = foreach ($f in @($setup, $portableZip)) {
+            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $(Split-Path $f -Leaf)"
+          }
+          $hashes | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-ChildItem dist | Format-Table Name, Length -AutoSize
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.XPODS_TAG }}
+          name: XPods ${{ env.XPODS_TAG }}
+          generate_release_notes: true
+          files: |
+            dist/XPods-Setup.exe
+            dist/XPods-v${{ env.XPODS_VERSION }}-Portable-x64.zip
+            dist/SHA256SUMS.txt

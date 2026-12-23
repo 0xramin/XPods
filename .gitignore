@@ -1,0 +1,15 @@
+# Build outputs and staged binaries
+build/
+.build/
+dist/
+out/
+.vs/
+screenshots/
+
+# Compiled artifacts
+*.pdb
+*.obj
+*.lib
+*.exp
+*.exe
+*.dll

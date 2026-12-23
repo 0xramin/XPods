@@ -1,0 +1,2 @@
+While this file exists next to XPods.exe, XPods runs in portable mode:
+settings.json and keys.bin are stored in .\data\, and app logs are stored in .\logs\.
