@@ -5,6 +5,8 @@
 #include "service/usbip.h"
 #include "service/updater.h"
 #include <mmsystem.h>
+#include <aclapi.h>
+#include <sddl.h>
 
 #pragma comment(lib, "winmm.lib")
 
@@ -98,9 +100,99 @@ static int run_sc(const wchar_t *args) {
     return (int)code;
 }
 
-static int cmd_install(bool start) {
+static bool is_trusted_service_sid(PSID sid) {
+    WELL_KNOWN_SID_TYPE wk[3] = {
+        WinLocalSystemSid,
+        WinBuiltinAdministratorsSid,
+        WinCreatorOwnerSid
+    };
+    for (int i = 0; i < 3; i++) {
+        BYTE buf[SECURITY_MAX_SID_SIZE];
+        DWORD sz = sizeof(buf);
+        if (CreateWellKnownSid(wk[i], NULL, buf, &sz) && EqualSid(sid, buf)) {
+            return true;
+        }
+    }
+    PSID ti = NULL;
+    bool ok = false;
+    if (ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &ti)) {
+        ok = (EqualSid(sid, ti) != FALSE);
+        LocalFree(ti);
+    }
+    return ok;
+}
+
+static bool dacl_only_trusted_writers(const wchar_t *path) {
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    DWORD err = GetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                      NULL, NULL, &dacl, NULL, &sd);
+    if (err != ERROR_SUCCESS || !dacl) {
+        if (sd) LocalFree(sd);
+        return false;
+    }
+    const ACCESS_MASK write_mask = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+                                   FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC |
+                                   WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    bool secure = true;
+    ACL_SIZE_INFORMATION info;
+    if (GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation)) {
+        for (DWORD i = 0; i < info.AceCount; i++) {
+            LPVOID ace_ptr = NULL;
+            if (!GetAce(dacl, i, &ace_ptr)) continue;
+            PACE_HEADER hdr = (PACE_HEADER)ace_ptr;
+            if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+                ACCESS_ALLOWED_ACE *aa = (ACCESS_ALLOWED_ACE *)ace_ptr;
+                if ((aa->Mask & write_mask) != 0 && !is_trusted_service_sid((PSID)&aa->SidStart)) {
+                    secure = false;
+                    break;
+                }
+            }
+        }
+    } else {
+        secure = false;
+    }
+    LocalFree(sd);
+    return secure;
+}
+
+static bool check_service_path_secure(const wchar_t *exe_path) {
+    if (!exe_path || !exe_path[0]) return false;
+
+    /* Reject reparse points on the executable or any parent directory. */
+    wchar_t cur[MAX_PATH];
+    wcsncpy_s(cur, MAX_PATH, exe_path, _TRUNCATE);
+    for (;;) {
+        DWORD attr = GetFileAttributesW(cur);
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return false;
+        }
+        wchar_t *slash = wcsrchr(cur, L'\\');
+        if (!slash) break;
+        if (slash == cur || (slash == cur + 2 && cur[1] == L':')) break;
+        *slash = L'\0';
+    }
+
+    if (!dacl_only_trusted_writers(exe_path)) return false;
+
+    wchar_t dir[MAX_PATH];
+    wcsncpy_s(dir, MAX_PATH, exe_path, _TRUNCATE);
+    wchar_t *slash = wcsrchr(dir, L'\\');
+    if (!slash) return false;
+    if (slash == dir + 2 && dir[1] == L':') *(slash + 1) = L'\0';
+    else *slash = L'\0';
+    return dacl_only_trusted_writers(dir);
+}
+
+static int cmd_install(bool start, bool allow_writable) {
     wchar_t exe[MAX_PATH], args[1024];
     GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (!allow_writable && !check_service_path_secure(exe)) {
+        fprintf(stderr,
+                "Refusing to install XPodsService (LocalSystem) from a user-writable or symlinked path.\n"
+                "Install to Program Files using XPods-Setup.exe or run enable-bluetooth-service.cmd.\n");
+        return 1;
+    }
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
     bool exists = false;
     if (scm) {
@@ -225,8 +317,12 @@ int wmain(int argc, wchar_t **argv) {
     const wchar_t *arg = argv[1];
     if (wcscmp(arg, L"--install") == 0) {
         bool start = true;
-        for (int i = 2; i < argc; i++) if (wcscmp(argv[i], L"--no-start") == 0) start = false;
-        return cmd_install(start);
+        bool allow_writable = false;
+        for (int i = 2; i < argc; i++) {
+            if (wcscmp(argv[i], L"--no-start") == 0) start = false;
+            else if (wcscmp(argv[i], L"--allow-writable") == 0) allow_writable = true;
+        }
+        return cmd_install(start, allow_writable);
     }
     if (wcscmp(arg, L"--stop") == 0) return cmd_stop(true);
     if (wcscmp(arg, L"--uninstall") == 0) return cmd_uninstall();
@@ -237,6 +333,6 @@ int wmain(int argc, wchar_t **argv) {
     }
     if (wcscmp(arg, L"--guard") == 0) return cmd_guard();
     if (wcscmp(arg, L"--status") == 0) return cmd_status();
-    fprintf(stderr, "usage: xpods-svc.exe [--install [--no-start] | --stop | --uninstall | --restore-native | --replug | --guard | --status]\n");
+    fprintf(stderr, "usage: xpods-svc.exe [--install [--no-start] [--allow-writable] | --stop | --uninstall | --restore-native | --replug | --guard | --status]\n");
     return 2;
 }

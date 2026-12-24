@@ -177,6 +177,8 @@ struct wp_usbip_server {
     SOCKET listener;
     int port;
     volatile LONG stopping;
+    volatile LONG active_hs;
+    HANDLE hs_done_ev;
     HANDLE accept_thread;
     SRWLOCK lock;
     wp_armed_t armed[WP_MAX_ARMED];
@@ -387,14 +389,27 @@ static unsigned __stdcall handshake_thread(void *arg) {
         }
         WP_LOG_WARN("usbip", "refused import of %s (peer pid %d)", bus_id, peer);
         closesocket(client);
+        if (InterlockedDecrement(&srv->active_hs) == 0 && srv->hs_done_ev) {
+            SetEvent(srv->hs_done_ev);
+        }
         return 0;
     }
 
     DWORD inf = 0;
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char *)&inf, sizeof(inf));
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, (const char *)&inf, sizeof(inf));
+    if (accepted && slot >= 0) {
+        AcquireSRWLockExclusive(&srv->lock);
+        if (srv->armed[slot].client == client) {
+            /* Keep ownership with caller. */
+        }
+        ReleaseSRWLockExclusive(&srv->lock);
+    }
     WP_LOG_INFO("usbip", "import of %s accepted (peer pid %d)", bus_id, peer);
     if (done_ev) SetEvent(done_ev);
+    if (InterlockedDecrement(&srv->active_hs) == 0 && srv->hs_done_ev) {
+        SetEvent(srv->hs_done_ev);
+    }
     return 0;
 }
 
@@ -403,13 +418,23 @@ static unsigned __stdcall accept_thread(void *arg) {
     while (!InterlockedCompareExchange(&srv->stopping, 0, 0)) {
         SOCKET c = accept(srv->listener, NULL, NULL);
         if (c == INVALID_SOCKET) break;
+        if (InterlockedCompareExchange(&srv->stopping, 0, 0) != 0) { closesocket(c); break; }
         hs_ctx_t *hc = (hs_ctx_t *)malloc(sizeof(*hc));
         if (!hc) { closesocket(c); continue; }
         hc->srv = srv;
         hc->client = c;
+        if (InterlockedIncrement(&srv->active_hs) == 1 && srv->hs_done_ev) {
+            ResetEvent(srv->hs_done_ev);
+        }
         HANDLE t = (HANDLE)_beginthreadex(NULL, 0, handshake_thread, hc, 0, NULL);
         if (t) CloseHandle(t);
-        else { free(hc); closesocket(c); }
+        else {
+            free(hc);
+            closesocket(c);
+            if (InterlockedDecrement(&srv->active_hs) == 0 && srv->hs_done_ev) {
+                SetEvent(srv->hs_done_ev);
+            }
+        }
     }
     return 0;
 }
@@ -438,6 +463,7 @@ wp_usbip_server_t *wp_usbip_server_create(void) {
     if (!srv) { closesocket(ls); return NULL; }
     srv->listener = ls;
     srv->port = ntohs(addr.sin_port);
+    srv->hs_done_ev = CreateEventW(NULL, TRUE, TRUE, NULL);
     InitializeSRWLock(&srv->lock);
     for (int i = 0; i < WP_MAX_ARMED; i++) srv->armed[i].client = INVALID_SOCKET;
 
@@ -453,6 +479,10 @@ void wp_usbip_server_destroy(wp_usbip_server_t *srv) {
     if (srv->accept_thread) {
         WaitForSingleObject(srv->accept_thread, 3000);
         CloseHandle(srv->accept_thread);
+    }
+    if (srv->hs_done_ev) {
+        WaitForSingleObject(srv->hs_done_ev, 3000);
+        CloseHandle(srv->hs_done_ev);
     }
     free(srv);
 }

@@ -38,6 +38,9 @@ wp_aap_session_t *wp_aap_session_create(uint64_t address, HANDLE pipe, wp_settin
 void wp_aap_session_carry_over(wp_aap_session_t *s, const wp_device_state_t *previous_state,
                                bool resume_heart_rate);
 void wp_aap_session_start(wp_aap_session_t *s);
+void wp_aap_session_add_ref(wp_aap_session_t *s);
+void wp_aap_session_close(wp_aap_session_t *s);
+void wp_aap_session_release(wp_aap_session_t *s);
 void wp_aap_session_destroy(wp_aap_session_t *s);
 
 bool wp_aap_session_add_listener(wp_aap_session_t *s, const wp_aap_session_callbacks_t *cbs);

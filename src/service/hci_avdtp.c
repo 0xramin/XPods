@@ -243,9 +243,8 @@ void hci_avdtp_on_own_answer(wp_hci_proxy_t *p, wp_hci_link_t *link, const uint8
 
 static unsigned __stdcall own_avdtp_timeout_thread(void *arg) {
     avdtp_timeout_ctx_t *tc = (avdtp_timeout_ctx_t *)arg;
-    Sleep(WP_AVDTP_ANSWER_TIMEOUT_MS);
     wp_hci_proxy_t *p = tc->p;
-    if (!InterlockedCompareExchange(&p->shutting_down, 0, 0)) {
+    if (hci_timer_wait(p, WP_AVDTP_ANSWER_TIMEOUT_MS)) {
         AcquireSRWLockExclusive(&p->gate);
         wp_hci_link_t *link = hci_find_link_by_handle(p, tc->handle);
         if (link && link->address == tc->address && link->has_avdtp &&
@@ -264,6 +263,7 @@ static unsigned __stdcall own_avdtp_timeout_thread(void *arg) {
         ReleaseSRWLockExclusive(&p->gate);
     }
     free(tc);
+    hci_timer_leave(p);
     return 0;
 }
 
@@ -279,6 +279,7 @@ static void send_own_avdtp(wp_hci_proxy_t *p, wp_hci_link_t *link, uint8_t signa
     uint8_t payload[3] = { (uint8_t)(a->own_label << 4), signal, (uint8_t)(a->seid << 2) };
     hci_send_l2cap(p, link, a->signal_remote, payload, sizeof(payload));
 
+    if (!hci_timer_enter(p)) return;
     avdtp_timeout_ctx_t *tc = (avdtp_timeout_ctx_t *)malloc(sizeof(*tc));
     if (tc) {
         tc->p = p;
@@ -288,7 +289,9 @@ static void send_own_avdtp(wp_hci_proxy_t *p, wp_hci_link_t *link, uint8_t signa
         tc->sent = sent;
         HANDLE t = (HANDLE)_beginthreadex(NULL, 0, own_avdtp_timeout_thread, tc, 0, NULL);
         if (t) CloseHandle(t);
-        else free(tc);
+        else { free(tc); hci_timer_leave(p); }
+    } else {
+        hci_timer_leave(p);
     }
 }
 

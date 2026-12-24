@@ -4,7 +4,7 @@ param(
     [switch]$SkipNative,
     [switch]$SkipInstaller,
     [switch]$SkipTests,
-    [string]$Version = '1.0.0'
+    [string]$Version = '1.0.1'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -156,6 +156,8 @@ function Copy-StagedFiles([string]$Dest, [string]$Label) {
     return $true
 }
 
+Invoke-Script 'native\fetch-usbip.ps1'
+
 $publish = Join-Path $build 'publish'
 if (Copy-StagedFiles $publish 'publish') {
     Write-Host "Staged publish directory: $publish"
@@ -174,23 +176,21 @@ if (Copy-StagedFiles $portable 'portable') {
         }
     }
     $usbipSrc = Join-Path $build 'deps\USBip-0.9.8.1-x64.exe'
-    if (Test-Path $usbipSrc) {
-        $depsDst = Join-Path $portable 'deps'
-        New-Item -ItemType Directory -Force $depsDst | Out-Null
-        Copy-Item -Force $usbipSrc (Join-Path $depsDst 'USBip-0.9.8.1-x64.exe')
+    if (-not (Test-Path $usbipSrc)) {
+        throw "Missing required USBip installer: $usbipSrc"
     }
+    $depsDst = Join-Path $portable 'deps'
+    New-Item -ItemType Directory -Force $depsDst | Out-Null
+    Copy-Item -Force $usbipSrc (Join-Path $depsDst 'USBip-0.9.8.1-x64.exe')
     Write-Host "Staged portable directory: $portable"
     Get-ChildItem -Path $portable -File | ForEach-Object {
         Write-Host ("  {0}: {1:N1} KB" -f $_.Name, ($_.Length / 1KB))
     }
-    if (Test-Path (Join-Path $portable 'deps\USBip-0.9.8.1-x64.exe')) {
-        $u = Get-Item (Join-Path $portable 'deps\USBip-0.9.8.1-x64.exe')
-        Write-Host ("  deps\{0}: {1:N1} KB" -f $u.Name, ($u.Length / 1KB))
-    }
+    $u = Get-Item (Join-Path $portable 'deps\USBip-0.9.8.1-x64.exe')
+    Write-Host ("  deps\{0}: {1:N1} KB" -f $u.Name, ($u.Length / 1KB))
 }
 
 if (-not $SkipInstaller) {
-    Invoke-Script 'native\fetch-usbip.ps1'
 
     $innoKey = 'Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1'
     $candidates = foreach ($key in "HKLM:\SOFTWARE\$innoKey", "HKLM:\SOFTWARE\WOW6432Node\$innoKey", "HKCU:\SOFTWARE\$innoKey") {

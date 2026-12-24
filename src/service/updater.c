@@ -17,6 +17,11 @@
 #define WP_UPD_PATH_W           L"/repos/0xramin/XPods/releases/latest"
 #endif
 #define WP_UPD_ASSET_NAME       "XPods-Setup.exe"
+#define WP_UPD_DOWNLOAD_PREFIX  "https://github.com/0xramin/XPods/releases/download/"
+#define WP_UPD_NOTES_PREFIX     "https://github.com/0xramin/XPods/releases/"
+#ifndef XPODS_SIGNER_THUMBPRINT
+#define XPODS_SIGNER_THUMBPRINT ""
+#endif
 #define WP_UPD_STAGED_VAL_W     L"UpdateStaged"
 #define WP_UPD_ATTEMPTS_VAL_W   L"UpdateAttempts"
 #define WP_UPD_RELAUNCH_VAL_W   L"RelaunchSessions"
@@ -25,6 +30,10 @@
 #define WP_UPD_RETRY_DELAY_MS    (5u * 60u * 1000u)
 
 static const wchar_t *g_upd_path_w = WP_UPD_PATH_W;
+
+static bool updater_signing_configured(void) {
+    return strlen(XPODS_SIGNER_THUMBPRINT) == 64;
+}
 
 typedef struct wp_ver {
     int major;
@@ -53,6 +62,9 @@ struct wp_updater {
     bool working;
     volatile LONG now_flag;
     DWORD next_wait_ms;
+
+    volatile LONG active_waits;
+    HANDLE waits_done_ev;
 };
 
 static bool parse_version(const char *s, wp_ver_t *out) {
@@ -146,6 +158,7 @@ static void reg_delete_val(const wchar_t *name) {
 }
 
 bool wp_updater_get_auto(void) {
+    if (!updater_signing_configured()) return false;
     DWORD v = 0;
     if (!reg_read_dword(L"AutoUpdate", &v)) return false;
     return v != 0;
@@ -194,11 +207,87 @@ done:
     return ok;
 }
 
-static bool sha256_file(const wchar_t *path, char out_hex[65]) {
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    bool ok = sha256_handle(f, out_hex);
-    CloseHandle(f);
+static bool verify_authenticode_handle(HANDLE hFile, const wchar_t *path) {
+    if (!updater_signing_configured()) return false;
+    if (!hFile || hFile == INVALID_HANDLE_VALUE || !path || !path[0]) return false;
+
+    WINTRUST_FILE_INFO fi;
+    ZeroMemory(&fi, sizeof(fi));
+    fi.cbStruct = sizeof(fi);
+    fi.pcwszFilePath = path;
+    fi.hFile = hFile;
+
+    WINTRUST_DATA wtd;
+    ZeroMemory(&wtd, sizeof(wtd));
+    wtd.cbStruct = sizeof(wtd);
+    wtd.dwUIChoice = WTD_UI_NONE;
+    wtd.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
+    wtd.dwUnionChoice = WTD_CHOICE_FILE;
+    wtd.pFile = &fi;
+    wtd.dwStateAction = WTD_STATEACTION_VERIFY;
+    wtd.dwProvFlags = WTD_SAFER_FLAG;
+
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    LONG status = WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &action, &wtd);
+    wtd.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &action, &wtd);
+    if (status != ERROR_SUCCESS) {
+        WP_LOG_WARN("update", "Authenticode verification failed: 0x%08lX", (unsigned long)status);
+        return false;
+    }
+
+    DWORD enc = 0, content = 0, fmt = 0;
+    HCERTSTORE store = NULL;
+    HCRYPTMSG msg = NULL;
+    PCMSG_SIGNER_INFO si = NULL;
+    PCCERT_CONTEXT cert = NULL;
+    bool ok = false;
+
+    if (!CryptQueryObject(CERT_QUERY_OBJECT_FILE, path,
+                          CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                          CERT_QUERY_FORMAT_FLAG_BINARY,
+                          0, &enc, &content, &fmt, &store, &msg, NULL)) {
+        goto done;
+    }
+    DWORD si_sz = 0;
+    if (!CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, NULL, &si_sz) || si_sz == 0) {
+        goto done;
+    }
+    si = (PCMSG_SIGNER_INFO)malloc(si_sz);
+    if (!si || !CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, si, &si_sz)) {
+        goto done;
+    }
+    CERT_INFO ci;
+    ZeroMemory(&ci, sizeof(ci));
+    ci.Issuer = si->Issuer;
+    ci.SerialNumber = si->SerialNumber;
+    cert = CertFindCertificateInStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                                      0, CERT_FIND_SUBJECT_CERT, &ci, NULL);
+    if (!cert) goto done;
+
+    BCRYPT_ALG_HANDLE alg = NULL;
+    uint8_t digest[32];
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0) {
+        if (BCryptHash(alg, NULL, 0, cert->pbCertEncoded, cert->cbCertEncoded,
+                       digest, sizeof(digest)) == 0) {
+            char hex[65];
+            for (int i = 0; i < 32; i++) {
+                snprintf(hex + i * 2, 3, "%02X", digest[i]);
+            }
+            hex[64] = '\0';
+            ok = (_stricmp(hex, XPODS_SIGNER_THUMBPRINT) == 0);
+            if (!ok) {
+                WP_LOG_WARN("update", "signer certificate thumbprint mismatch");
+            }
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+
+done:
+    if (cert) CertFreeCertificateContext(cert);
+    free(si);
+    if (msg) CryptMsgClose(msg);
+    if (store) CertCloseStore(store, 0);
     return ok;
 }
 
@@ -422,27 +511,52 @@ void wp_updater_relaunch_app(void) {
 
 typedef struct setup_wait_ctx {
     HANDLE proc;
+    HANDLE stop_event;
+    wp_updater_t *owner;
     wp_ver_t ver;
     wp_updater_failed_cb failed;
     void *ctx;
 } setup_wait_ctx_t;
 
+static void updater_wait_leave(wp_updater_t *u) {
+    if (!u) return;
+    if (InterlockedDecrement(&u->active_waits) == 0 && u->waits_done_ev) {
+        SetEvent(u->waits_done_ev);
+    }
+}
+
 static unsigned __stdcall setup_wait_thread(void *arg) {
     setup_wait_ctx_t *sc = (setup_wait_ctx_t *)arg;
-    WaitForSingleObject(sc->proc, INFINITE);
-    DWORD code = 0;
-    GetExitCodeProcess(sc->proc, &code);
+    wp_updater_t *owner = sc->owner;
+    DWORD wr = WAIT_OBJECT_0;
+    if (sc->stop_event) {
+        HANDLE waits[2] = { sc->stop_event, sc->proc };
+        wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+    } else {
+        WaitForSingleObject(sc->proc, INFINITE);
+        wr = WAIT_OBJECT_0 + 1;
+    }
+    if (wr != WAIT_OBJECT_0 || !sc->stop_event) {
+        DWORD code = 0;
+        GetExitCodeProcess(sc->proc, &code);
+        char vstr[32];
+        format_version(sc->ver, vstr, sizeof(vstr));
+        WP_LOG_WARN("update", "Setup %s ended (exit code %lu) without replacing this service", vstr, code);
+        if (sc->failed) sc->failed(sc->ctx);
+    }
     CloseHandle(sc->proc);
-    char vstr[32];
-    format_version(sc->ver, vstr, sizeof(vstr));
-    WP_LOG_WARN("update", "Setup %s ended (exit code %lu) without replacing this service", vstr, code);
-    if (sc->failed) sc->failed(sc->ctx);
     free(sc);
+    updater_wait_leave(owner);
     return 0;
 }
 
-static bool launch_staged(wp_ver_t ver, const wchar_t *file, const char *expected_sha,
+static bool launch_staged(wp_updater_t *owner, wp_ver_t ver, const wchar_t *file, const char *expected_sha,
                           bool app_running, wp_updater_failed_cb failed, void *ctx) {
+    if (!updater_signing_configured()) {
+        WP_LOG_WARN("update", "refusing to run unsigned installer as SYSTEM");
+        return false;
+    }
+
     HANDLE hold = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hold == INVALID_HANDLE_VALUE) {
         WP_LOG_ERROR("update", "Setup file cannot be opened: %lu", GetLastError());
@@ -454,6 +568,15 @@ static bool launch_staged(wp_ver_t ver, const wchar_t *file, const char *expecte
         char vstr[32];
         format_version(ver, vstr, sizeof(vstr));
         WP_LOG_WARN("update", "staged %s changed on disk; removed", vstr);
+        CloseHandle(hold);
+        clear_staged();
+        return false;
+    }
+
+    if (!verify_authenticode_handle(hold, file)) {
+        char vstr[32];
+        format_version(ver, vstr, sizeof(vstr));
+        WP_LOG_WARN("update", "staged %s failed Authenticode signature check; removed", vstr);
         CloseHandle(hold);
         clear_staged();
         return false;
@@ -499,12 +622,17 @@ static bool launch_staged(wp_ver_t ver, const wchar_t *file, const char *expecte
     setup_wait_ctx_t *sc = (setup_wait_ctx_t *)calloc(1, sizeof(*sc));
     if (sc) {
         sc->proc = pi.hProcess;
+        sc->stop_event = owner ? owner->stop_event : NULL;
+        sc->owner = owner;
         sc->ver = ver;
         sc->failed = failed;
         sc->ctx = ctx;
+        if (owner && InterlockedIncrement(&owner->active_waits) == 1 && owner->waits_done_ev) {
+            ResetEvent(owner->waits_done_ev);
+        }
         HANDLE t = (HANDLE)_beginthreadex(NULL, 0, setup_wait_thread, sc, 0, NULL);
         if (t) CloseHandle(t);
-        else { CloseHandle(pi.hProcess); free(sc); }
+        else { CloseHandle(pi.hProcess); free(sc); updater_wait_leave(owner); }
     } else {
         CloseHandle(pi.hProcess);
     }
@@ -541,7 +669,7 @@ bool wp_updater_install_staged_at_start(wp_updater_failed_cb failed, void *ctx) 
     }
 
     record_app_sessions();
-    return launch_staged(ver, file, sha, false, failed, ctx);
+    return launch_staged(NULL, ver, file, sha, false, failed, ctx);
 }
 
 static void notify_changed(wp_updater_t *u) {
@@ -788,8 +916,11 @@ static bool do_check(wp_updater_t *u) {
 
     yyjson_val *html = yyjson_obj_get(root, "html_url");
     const char *notes = yyjson_is_str(html) ? yyjson_get_str(html) : "";
+    if (_strnicmp(notes, WP_UPD_NOTES_PREFIX, strlen(WP_UPD_NOTES_PREFIX)) != 0) {
+        notes = "";
+    }
 
-    bool is_newer = (compare_version(latest, current_ver()) > 0) && asset_url != NULL;
+    bool is_newer = (compare_version(latest, current_ver()) > 0) && (asset_url != NULL || notes[0] != '\0');
     AcquireSRWLockExclusive(&u->lock);
     u->checked = true;
     if (new_etag[0]) strncpy_s(u->etag, sizeof(u->etag), new_etag, _TRUNCATE);
@@ -809,14 +940,21 @@ static bool do_check(wp_updater_t *u) {
 }
 
 static bool do_download(wp_updater_t *u, wp_ver_t ver, wchar_t out_file[MAX_PATH], char out_sha[65]) {
+    if (!updater_signing_configured()) {
+        WP_LOG_WARN("update", "download refused: release signing thumbprint is not configured");
+        set_error(u, "S1");
+        return false;
+    }
+
     char url[512], digest[128];
     AcquireSRWLockShared(&u->lock);
     strncpy_s(url, sizeof(url), u->asset_url, _TRUNCATE);
     strncpy_s(digest, sizeof(digest), u->digest, _TRUNCATE);
     ReleaseSRWLockShared(&u->lock);
 
-    if (_strnicmp(url, "https://", 8) != 0 || _strnicmp(digest, "sha256:", 7) != 0) {
-        WP_LOG_WARN("update", "download refused: missing https URL or sha256 digest");
+    if (_strnicmp(url, WP_UPD_DOWNLOAD_PREFIX, strlen(WP_UPD_DOWNLOAD_PREFIX)) != 0 ||
+        _strnicmp(digest, "sha256:", 7) != 0) {
+        WP_LOG_WARN("update", "download refused: untrusted URL or missing sha256 digest");
         set_error(u, "D2");
         return false;
     }
@@ -842,17 +980,32 @@ static bool do_download(wp_updater_t *u, wp_ver_t ver, wchar_t out_file[MAX_PATH
         return false;
     }
 
-    if (!sha256_file(out_file, out_sha) || _stricmp(out_sha, expected) != 0) {
+    HANDLE vf = CreateFileW(out_file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (vf == INVALID_HANDLE_VALUE) {
+        DeleteFileW(out_file);
+        set_error(u, "D1");
+        return false;
+    }
+    if (!sha256_handle(vf, out_sha) || _stricmp(out_sha, expected) != 0) {
+        CloseHandle(vf);
         WP_LOG_WARN("update", "download of %s does not match its digest", vstr);
         DeleteFileW(out_file);
         set_error(u, "D2");
         return false;
     }
+    if (!verify_authenticode_handle(vf, out_file)) {
+        CloseHandle(vf);
+        WP_LOG_WARN("update", "download of %s failed Authenticode signature verification", vstr);
+        DeleteFileW(out_file);
+        set_error(u, "S1");
+        return false;
+    }
+    CloseHandle(vf);
 
     wchar_t staged_w[MAX_PATH + 128];
     swprintf(staged_w, WP_ARRAY_LEN(staged_w), L"%S|%s|%S", vstr, out_file, out_sha);
     reg_write_str(WP_UPD_STAGED_VAL_W, staged_w);
-    WP_LOG_INFO("update", "downloaded %s, digest verified", vstr);
+    WP_LOG_INFO("update", "downloaded %s, digest and signature verified", vstr);
     set_error(u, "");
     return true;
 }
@@ -897,7 +1050,7 @@ static void run_once(wp_updater_t *u) {
     avail = u->available;
     ReleaseSRWLockShared(&u->lock);
 
-    if (!has_avail || (!now && !wp_updater_get_auto())) {
+    if (!has_avail || !updater_signing_configured() || (!now && !wp_updater_get_auto())) {
         goto finish;
     }
 
@@ -922,7 +1075,7 @@ static void run_once(wp_updater_t *u) {
 
     record_app_sessions();
     set_status(u, WP_UPD_INSTALLING);
-    if (!launch_staged(avail, sfile, ssha, true, setup_failed_cb, u)) {
+    if (!launch_staged(u, avail, sfile, ssha, true, setup_failed_cb, u)) {
         setup_failed_cb(u);
     }
 
@@ -961,6 +1114,7 @@ wp_updater_t *wp_updater_create(wp_updater_changed_cb changed, void *ctx) {
     InitializeSRWLock(&u->lock);
     u->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     u->wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    u->waits_done_ev = CreateEventW(NULL, TRUE, TRUE, NULL);
     u->next_wait_ms = WP_UPD_CHECK_INTERVAL_MS;
 
     wp_ver_t sv;
@@ -984,6 +1138,10 @@ void wp_updater_destroy(wp_updater_t *u) {
     if (u->thread) {
         WaitForSingleObject(u->thread, 5000);
         CloseHandle(u->thread);
+    }
+    if (u->waits_done_ev) {
+        WaitForSingleObject(u->waits_done_ev, 5000);
+        CloseHandle(u->waits_done_ev);
     }
     if (u->stop_event) CloseHandle(u->stop_event);
     if (u->wake_event) CloseHandle(u->wake_event);

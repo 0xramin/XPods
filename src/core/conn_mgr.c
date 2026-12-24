@@ -347,9 +347,10 @@ static void on_session_ended(void *ctx, wp_session_end_t end, wp_session_status_
     }
 }
 
-static void detach_locked(wp_conn_mgr_t *cm, const char *reason) {
+static wp_aap_session_t *detach_locked(wp_conn_mgr_t *cm, const char *reason, uint64_t *out_addr) {
+    if (out_addr) *out_addr = 0;
     wp_aap_session_t *s = cm->session;
-    if (!s) return;
+    if (!s) return NULL;
     uint64_t addr = wp_aap_session_address(s);
     wp_device_state_t st;
     wp_aap_session_get_state(s, &st);
@@ -366,8 +367,15 @@ static void detach_locked(wp_conn_mgr_t *cm, const char *reason) {
         retry_entry_t *r = find_retry_locked(cm, addr, NULL);
         if (r) r->no_reports = 0;
     }
-    emit_detached(cm, addr);
-    wp_aap_session_destroy(s);
+    if (out_addr) *out_addr = addr;
+    return s;
+}
+
+static void finish_detach(wp_conn_mgr_t *cm, wp_aap_session_t *s, uint64_t addr) {
+    if (!s) return;
+    if (addr) emit_detached(cm, addr);
+    wp_aap_session_close(s);
+    wp_aap_session_release(s);
     emit_devices_changed(cm);
 }
 
@@ -472,14 +480,20 @@ static void schedule_retry_locked(wp_conn_mgr_t *cm, uint64_t addr) {
     LeaveCriticalSection(&cm->q_lock);
 }
 
-static void follow_locked(wp_conn_mgr_t *cm, uint64_t addr, const char *why) {
+static void follow_locked(wp_conn_mgr_t *cm, uint64_t addr, const char *why,
+                          wp_aap_session_t **out_detached, uint64_t *out_detached_addr) {
+    if (out_detached) *out_detached = NULL;
+    if (out_detached_addr) *out_detached_addr = 0;
     if (cm->session && wp_aap_session_address(cm->session) == addr) return;
     if (!wp_bt_link_is_up(cm->link, addr)) return;
     if (get_idle(cm, addr) == WP_IDLE_USER_DISCONNECTED) return;
     char mac[13];
     wp_mac_format(addr, mac);
     WP_LOG_INFO("follow", "%s (%s): switching", mac, why);
-    if (cm->session) detach_locked(cm, "follow default output");
+    if (cm->session) {
+        wp_aap_session_t *ds = detach_locked(cm, "follow default output", out_detached_addr);
+        if (out_detached) *out_detached = ds;
+    }
     attach_locked(cm, addr, "follow default output", true);
 }
 
@@ -545,14 +559,17 @@ static void handle_link_job(wp_conn_mgr_t *cm, uint64_t addr) {
         return;
     }
     bool up = addr != 0 && wp_bt_link_is_up(cm->link, addr);
+    wp_aap_session_t *detached = NULL;
+    uint64_t detached_addr = 0;
     if (addr != 0 && !up) {
         remove_retry_locked(cm, addr);
         set_idle(cm, addr, WP_IDLE_NONE, "link down");
         if (cm->session && wp_aap_session_address(cm->session) == addr) {
-            detach_locked(cm, "link down");
+            detached = detach_locked(cm, "link down", &detached_addr);
         }
         attach_other_up_locked(cm, addr);
         LeaveCriticalSection(&cm->gate);
+        finish_detach(cm, detached, detached_addr);
         return;
     }
     if (addr != 0) {
@@ -564,10 +581,11 @@ static void handle_link_job(wp_conn_mgr_t *cm, uint64_t addr) {
     if (cm->session) {
         if (addr != 0 && wp_aap_session_address(cm->session) != addr) {
             if (wpn_audio_is_default_output(addr) == 1) {
-                follow_locked(cm, addr, "link up as default output");
+                follow_locked(cm, addr, "link up as default output", &detached, &detached_addr);
             }
         }
         LeaveCriticalSection(&cm->gate);
+        finish_detach(cm, detached, detached_addr);
         return;
     }
     uint64_t last = wp_settings_get_last_used(cm->settings);
@@ -597,9 +615,10 @@ static void handle_session_end(wp_conn_mgr_t *cm, uint64_t addr, wp_session_end_
         wp_aap_session_get_state(cm->session, &cm->reattaching_state);
         cm->reattaching_hr = (cm->reattaching_state.heart_rate != WP_HR_OFF);
     }
-    detach_locked(cm, end == WP_SESSION_END_LINK_LOST ? "read error 1167"
-                    : end == WP_SESSION_END_NO_INITIAL_REPORT ? "no initial report"
-                    : "read error");
+    uint64_t detached_addr = 0;
+    wp_aap_session_t *detached = detach_locked(cm, end == WP_SESSION_END_LINK_LOST ? "read error 1167"
+                                                  : end == WP_SESSION_END_NO_INITIAL_REPORT ? "no initial report"
+                                                  : "read error", &detached_addr);
     if (reattach) {
         retry_entry_t *r = get_or_add_retry_locked(cm, addr);
         if (r && ++r->no_reports >= NO_REPORT_SESSIONS) {
@@ -613,6 +632,7 @@ static void handle_session_end(wp_conn_mgr_t *cm, uint64_t addr, wp_session_end_
             if (!ok) emit_devices_changed(cm);
         }
         LeaveCriticalSection(&cm->gate);
+        finish_detach(cm, detached, detached_addr);
         return;
     }
     if (can_auto_attach(cm, addr)) {
@@ -623,6 +643,7 @@ static void handle_session_end(wp_conn_mgr_t *cm, uint64_t addr, wp_session_end_
     }
     attach_other_up_locked(cm, addr);
     LeaveCriticalSection(&cm->gate);
+    finish_detach(cm, detached, detached_addr);
 }
 
 static unsigned __stdcall cm_worker_proc(void *param) {
@@ -766,11 +787,14 @@ void wp_conn_mgr_destroy(wp_conn_mgr_t *cm) {
         CloseHandle(cm->worker);
     }
 
+    wp_aap_session_t *detached = NULL;
+    uint64_t detached_addr = 0;
     EnterCriticalSection(&cm->gate);
     cm->disposed = true;
     cm->retry_count = 0;
-    if (cm->session) detach_locked(cm, "exit");
+    if (cm->session) detached = detach_locked(cm, "exit", &detached_addr);
     LeaveCriticalSection(&cm->gate);
+    finish_detach(cm, detached, detached_addr);
 
     cm_job_t *j = cm->q_head;
     while (j) { cm_job_t *n = j->next; free(j); j = n; }
@@ -883,10 +907,11 @@ uint64_t wp_conn_mgr_get_shown_session_address(wp_conn_mgr_t *cm) {
     return a;
 }
 
-wp_aap_session_t *wp_conn_mgr_get_session(wp_conn_mgr_t *cm) {
+wp_aap_session_t *wp_conn_mgr_acquire_session(wp_conn_mgr_t *cm) {
     if (!cm) return NULL;
     EnterCriticalSection(&cm->gate);
     wp_aap_session_t *s = cm->session;
+    if (s) wp_aap_session_add_ref(s);
     LeaveCriticalSection(&cm->gate);
     return s;
 }
@@ -910,6 +935,8 @@ bool wp_conn_mgr_get_shown_state(wp_conn_mgr_t *cm, uint64_t *out_addr, wp_devic
 
 bool wp_conn_mgr_connect(wp_conn_mgr_t *cm, uint64_t addr) {
     if (!cm) return false;
+    wp_aap_session_t *detached = NULL;
+    uint64_t detached_addr = 0;
     EnterCriticalSection(&cm->gate);
     bool ok = false;
     if (!cm->disposed) {
@@ -917,24 +944,30 @@ bool wp_conn_mgr_connect(wp_conn_mgr_t *cm, uint64_t addr) {
         if (cm->session && wp_aap_session_address(cm->session) == addr) {
             ok = true;
         } else if (wp_bt_link_is_up(cm->link, addr)) {
-            if (cm->session) detach_locked(cm, "switch");
+            if (cm->session) detached = detach_locked(cm, "switch", &detached_addr);
             ok = attach_locked(cm, addr, "user", true);
         }
     }
     LeaveCriticalSection(&cm->gate);
+    finish_detach(cm, detached, detached_addr);
     return ok;
 }
 
 void wp_conn_mgr_follow_default_output(wp_conn_mgr_t *cm, uint64_t addr) {
     if (!cm) return;
+    wp_aap_session_t *detached = NULL;
+    uint64_t detached_addr = 0;
     EnterCriticalSection(&cm->gate);
-    if (!cm->disposed) follow_locked(cm, addr, "default output changed");
+    if (!cm->disposed) follow_locked(cm, addr, "default output changed", &detached, &detached_addr);
     LeaveCriticalSection(&cm->gate);
+    finish_detach(cm, detached, detached_addr);
 }
 
 bool wp_conn_mgr_disconnect(wp_conn_mgr_t *cm) {
     if (!cm) return false;
     uint64_t addr = 0;
+    uint64_t detached_addr = 0;
+    wp_aap_session_t *detached = NULL;
     EnterCriticalSection(&cm->gate);
     if (!cm->session) {
         LeaveCriticalSection(&cm->gate);
@@ -950,9 +983,10 @@ bool wp_conn_mgr_disconnect(wp_conn_mgr_t *cm) {
 
     remove_retry_locked(cm, addr);
     set_idle(cm, addr, WP_IDLE_USER_DISCONNECTED, "user disconnect");
-    detach_locked(cm, "user disconnect");
+    detached = detach_locked(cm, "user disconnect", &detached_addr);
     attach_other_up_locked(cm, addr);
     LeaveCriticalSection(&cm->gate);
+    finish_detach(cm, detached, detached_addr);
 
     bool accepted = false;
     for (int attempt = 1; attempt <= 2 && wp_bt_link_is_up(cm->link, addr) && get_idle(cm, addr) == WP_IDLE_USER_DISCONNECTED; attempt++) {

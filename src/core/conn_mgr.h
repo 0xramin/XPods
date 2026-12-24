@@ -50,7 +50,8 @@ bool wp_conn_mgr_get_devices(wp_conn_mgr_t *cm, wp_known_device_t **out_list, si
 
 uint64_t wp_conn_mgr_get_session_address(wp_conn_mgr_t *cm);
 uint64_t wp_conn_mgr_get_shown_session_address(wp_conn_mgr_t *cm);
-wp_aap_session_t *wp_conn_mgr_get_session(wp_conn_mgr_t *cm);
+/* Returns a refcounted session pointer; caller must call wp_aap_session_release(). */
+wp_aap_session_t *wp_conn_mgr_acquire_session(wp_conn_mgr_t *cm);
 bool wp_conn_mgr_get_shown_state(wp_conn_mgr_t *cm, uint64_t *out_addr, wp_device_state_t *out_state);
 
 bool wp_conn_mgr_connect(wp_conn_mgr_t *cm, uint64_t address);

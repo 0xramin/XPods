@@ -291,6 +291,9 @@ struct wp_hci_proxy {
     uint8_t local_version[8];
     uint64_t local_address;
 
+    HANDLE stop_event;
+    volatile LONG active_timers;
+    HANDLE timers_done_ev;
     volatile LONG shutting_down;
 };
 
@@ -312,6 +315,9 @@ void hci_for_each_packet(const uint8_t *data, size_t len,
                          void *ctx);
 void hci_aap_add_ref(wp_aap_channel_t *ch);
 void hci_aap_release(wp_aap_channel_t *ch);
+bool hci_timer_enter(wp_hci_proxy_t *p);
+void hci_timer_leave(wp_hci_proxy_t *p);
+bool hci_timer_wait(wp_hci_proxy_t *p, DWORD ms);
 void hci_aap_send_voice_state(wp_aap_channel_t *ch, uint8_t state, int codec, int slots, int rx_len, int tx_len);
 void hci_aap_send_voice_data(wp_aap_channel_t *ch, const uint8_t *payload, size_t len);
 void hci_aap_add_downlink(wp_aap_channel_t *ch, const uint8_t *data, size_t len);

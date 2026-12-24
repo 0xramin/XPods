@@ -53,6 +53,8 @@ struct wp_aap_session {
     volatile LONG call_audio;
     volatile LONG no_initial_report;
     volatile LONG stream_seq;
+    volatile LONG refcount;
+    volatile LONG closed;
     bool resume_heart_rate;
     wp_session_end_t end_reason;
 
@@ -757,6 +759,8 @@ wp_aap_session_t *wp_aap_session_create(uint64_t address, HANDLE pipe, wp_settin
     s->address = address;
     s->pipe = pipe;
     s->settings = settings;
+    s->refcount = 1;
+    s->closed = 0;
     InitializeCriticalSection(&s->listener_lock);
     if (cbs) {
         s->listeners[s->listener_count++] = *cbs;
@@ -828,8 +832,14 @@ void wp_aap_session_start(wp_aap_session_t *s) {
     if (th != 0) s->init_thread = (HANDLE)th;
 }
 
-void wp_aap_session_destroy(wp_aap_session_t *s) {
+void wp_aap_session_add_ref(wp_aap_session_t *s) {
+    if (s) InterlockedIncrement(&s->refcount);
+}
+
+void wp_aap_session_close(wp_aap_session_t *s) {
     if (!s) return;
+    if (InterlockedExchange(&s->closed, 1) != 0) return;
+
     char mac[13];
     wp_mac_format(s->address, mac);
     WP_LOG_INFO("aap", "close session %s", mac);
@@ -840,17 +850,28 @@ void wp_aap_session_destroy(wp_aap_session_t *s) {
         CancelIoEx(s->pipe, NULL);
     }
 
-    if (s->init_thread) { WaitForSingleObject(s->init_thread, INFINITE); CloseHandle(s->init_thread); }
-    if (s->read_thread) { WaitForSingleObject(s->read_thread, INFINITE); CloseHandle(s->read_thread); }
-    if (s->hr_thread) { WaitForSingleObject(s->hr_thread, INFINITE); CloseHandle(s->hr_thread); }
+    if (s->init_thread) { WaitForSingleObject(s->init_thread, INFINITE); CloseHandle(s->init_thread); s->init_thread = NULL; }
+    if (s->read_thread) { WaitForSingleObject(s->read_thread, INFINITE); CloseHandle(s->read_thread); s->read_thread = NULL; }
+    if (s->hr_thread) { WaitForSingleObject(s->hr_thread, INFINITE); CloseHandle(s->hr_thread); s->hr_thread = NULL; }
 
     EnterCriticalSection(&s->save_lock);
     s->save_stop = true;
     WakeAllConditionVariable(&s->save_cv);
     LeaveCriticalSection(&s->save_lock);
-    if (s->save_thread) { WaitForSingleObject(s->save_thread, INFINITE); CloseHandle(s->save_thread); }
+    if (s->save_thread) { WaitForSingleObject(s->save_thread, INFINITE); CloseHandle(s->save_thread); s->save_thread = NULL; }
 
-    if (s->pipe != INVALID_HANDLE_VALUE) CloseHandle(s->pipe);
+    if (s->pipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(s->pipe);
+        s->pipe = INVALID_HANDLE_VALUE;
+    }
+}
+
+void wp_aap_session_release(wp_aap_session_t *s) {
+    if (!s) return;
+    if (InterlockedDecrement(&s->refcount) != 0) return;
+
+    wp_aap_session_close(s);
+
     CloseHandle(s->stop_ev);
     CloseHandle(s->first_packet_ev);
     CloseHandle(s->first_setting_ev);
@@ -869,6 +890,12 @@ void wp_aap_session_destroy(wp_aap_session_t *s) {
     DeleteCriticalSection(&s->state_lock);
     DeleteCriticalSection(&s->listener_lock);
     free(s);
+}
+
+void wp_aap_session_destroy(wp_aap_session_t *s) {
+    if (!s) return;
+    wp_aap_session_close(s);
+    wp_aap_session_release(s);
 }
 
 bool wp_aap_session_add_listener(wp_aap_session_t *s, const wp_aap_session_callbacks_t *cbs) {

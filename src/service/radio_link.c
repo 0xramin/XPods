@@ -103,6 +103,10 @@ struct wp_radio_link {
     bool voice_lead_due;
     int64_t voice_status[4];
     int64_t voice_bytes;
+
+    HANDLE stop_ev;
+    volatile LONG active_helpers;
+    HANDLE helpers_done_ev;
 };
 
 static void find_hci_pipes(const uint8_t *c, size_t clen, uint8_t *out_ev, uint8_t *out_in, uint8_t *out_out) {
@@ -163,6 +167,20 @@ static wp_urb_t *live_take(wp_radio_link_t *rl, uint32_t seq, bool remove) {
         }
     }
     ReleaseSRWLockExclusive(&rl->live_lock);
+    return u;
+}
+
+static wp_urb_t *live_find_ref(wp_radio_link_t *rl, uint32_t seq) {
+    wp_urb_t *u = NULL;
+    AcquireSRWLockShared(&rl->live_lock);
+    for (size_t i = 0; i < WP_MAX_LIVE_URBS; i++) {
+        if (rl->live[i].used && rl->live[i].seq == seq) {
+            u = rl->live[i].u;
+            wp_urb_add_ref(u);
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&rl->live_lock);
     return u;
 }
 
@@ -304,7 +322,9 @@ static void feed_silence(wp_radio_link_t *rl, const wp_urb_t *in_urb, const wp_i
                     memcpy(su->data, sil, slen);
                     su->data_len = slen;
                     su->packets = count;
-                    wp_iso_submit(ip, su);
+                    if (wp_iso_submit(ip, su) != 0) {
+                        wp_urb_free(su);
+                    }
                 } else {
                     wp_urb_free(su);
                 }
@@ -411,13 +431,21 @@ static void on_voice_iso(wp_radio_link_t *rl, wp_urb_t *u, int status, const wp_
                     ou->is_in = false;
                     ou->is_internal = true;
                     ou->packets = count;
-                    wp_iso_submit(rl->voice_out, ou);
+                    if (wp_iso_submit(rl->voice_out, ou) != 0) {
+                        wp_urb_free(ou);
+                    }
                 } else {
                     wp_urb_free(ou);
                 }
             }
         }
-        wp_iso_submit(rl->voice_in, u);
+        if (wp_iso_submit(rl->voice_in, u) != 0) {
+            drop_voice_packet(rl);
+            rl->voice_failures++;
+            ReleaseSRWLockExclusive(&rl->iso_lock);
+            wp_urb_free(u);
+            return;
+        }
     } else {
         wp_urb_free(u);
     }
@@ -830,16 +858,40 @@ static urb_queue_t *get_queue(wp_radio_link_t *rl, uint8_t pipe) {
 
 static void enqueue_urb(wp_radio_link_t *rl, uint8_t pipe, wp_urb_t *u) {
     urb_queue_t *q = get_queue(rl, pipe);
-    if (!q) { wp_urb_free(u); return; }
+    if (!q) {
+        if (!u->is_internal) {
+            live_take(rl, u->seq, true);
+            if (!InterlockedCompareExchange(&u->cancelled, 0, 0) &&
+                !InterlockedCompareExchange(&rl->lost, 0, 0)) {
+                size_t flen = 0;
+                uint8_t *frame = wp_usbip_ret(u->seq, WP_USBIP_EPIPE, 0, NULL, 0, &flen);
+                if (frame) { send_frame(rl, frame, flen); free(frame); }
+            }
+        }
+        wp_urb_free(u);
+        return;
+    }
+    bool accepted = false;
     AcquireSRWLockExclusive(&q->lock);
     if (!q->closed && q->count < WP_URB_QUEUE_CAP) {
         q->items[(q->head + q->count) % WP_URB_QUEUE_CAP] = u;
         q->count++;
         WakeConditionVariable(&q->cv);
-    } else {
-        wp_urb_free(u);
+        accepted = true;
     }
     ReleaseSRWLockExclusive(&q->lock);
+    if (!accepted) {
+        if (!u->is_internal) {
+            live_take(rl, u->seq, true);
+            if (!InterlockedCompareExchange(&u->cancelled, 0, 0) &&
+                !InterlockedCompareExchange(&rl->lost, 0, 0)) {
+                size_t flen = 0;
+                uint8_t *frame = wp_usbip_ret(u->seq, WP_USBIP_EPIPE, 0, NULL, 0, &flen);
+                if (frame) { send_frame(rl, frame, flen); free(frame); }
+            }
+        }
+        wp_urb_free(u);
+    }
 }
 
 void wp_radio_link_send_internal_acl(wp_radio_link_t *rl, uint32_t seq, const wp_hci_fragment_t *frags, size_t count) {
@@ -893,16 +945,25 @@ static unsigned __stdcall call_audio_end_thread(void *arg) {
     ReleaseSRWLockExclusive(&rl->iso_lock);
     for (size_t i = 0; i < n; i++) wp_iso_close(to_close[i]);
     WP_LOG_INFO("radio", "call audio ended: outgoing call audio stopped");
+    if (InterlockedDecrement(&rl->active_helpers) == 0 && rl->helpers_done_ev) {
+        SetEvent(rl->helpers_done_ev);
+    }
     return 0;
 }
 
 void wp_radio_link_on_call_audio_ended(wp_radio_link_t *rl) {
-    if (!rl) return;
+    if (!rl || (rl->stop_ev && WaitForSingleObject(rl->stop_ev, 0) == WAIT_OBJECT_0)) return;
     AcquireSRWLockExclusive(&rl->iso_lock);
     rl->call_audio_ended = true;
     ReleaseSRWLockExclusive(&rl->iso_lock);
+    if (InterlockedIncrement(&rl->active_helpers) == 1 && rl->helpers_done_ev) {
+        ResetEvent(rl->helpers_done_ev);
+    }
     HANDLE t = (HANDLE)_beginthreadex(NULL, 0, call_audio_end_thread, rl, 0, NULL);
     if (t) CloseHandle(t);
+    else if (InterlockedDecrement(&rl->active_helpers) == 0 && rl->helpers_done_ev) {
+        SetEvent(rl->helpers_done_ev);
+    }
 }
 
 void wp_radio_link_on_call_audio_started(wp_radio_link_t *rl) {
@@ -1055,7 +1116,9 @@ static unsigned __stdcall voice_worker_thread(void *arg) {
                 u->is_in = true;
                 u->is_internal = true;
                 u->packets = nframes;
-                wp_iso_submit(rl->voice_in, u);
+                if (wp_iso_submit(rl->voice_in, u) != 0) {
+                    wp_urb_free(u);
+                }
             }
         }
         ReleaseSRWLockExclusive(&rl->iso_lock);
@@ -1089,6 +1152,8 @@ wp_radio_link_t *wp_radio_link_create(SOCKET client, wp_winusb_dev_t *dev, wp_hc
     InitializeSRWLock(&rl->qmap_lock);
     InitializeSRWLock(&rl->iso_lock);
     InitializeConditionVariable(&rl->voice_cv);
+    rl->stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    rl->helpers_done_ev = CreateEventW(NULL, TRUE, TRUE, NULL);
 
     size_t clen = 0;
     const uint8_t *cfg = wp_winusb_config_desc(dev, &clen);
@@ -1113,7 +1178,7 @@ void wp_radio_link_run(wp_radio_link_t *rl) {
 
         if (cmd == WP_USBIP_CMD_UNLINK) {
             uint32_t victim = wp_usbip_u32(hdr, 20);
-            wp_urb_t *vu = live_take(rl, victim, false);
+            wp_urb_t *vu = live_find_ref(rl, victim);
             uint8_t reply[48];
             if (!vu) {
                 wp_usbip_ret_unlink(seq, 0, reply);
@@ -1130,6 +1195,7 @@ void wp_radio_link_run(wp_radio_link_t *rl) {
                 ReleaseSRWLockShared(&rl->iso_lock);
                 wp_usbip_ret_unlink(seq, WP_USBIP_ECONNRESET, reply);
                 send_frame(rl, reply, sizeof(reply));
+                wp_urb_free(vu);
             } else {
                 AcquireSRWLockExclusive(&vu->lock);
                 if (vu->completed) {
@@ -1148,6 +1214,7 @@ void wp_radio_link_run(wp_radio_link_t *rl) {
                     wp_usbip_ret_unlink(seq, WP_USBIP_ECONNRESET, reply);
                     send_frame(rl, reply, sizeof(reply));
                 }
+                wp_urb_free(vu);
             }
             continue;
         }
@@ -1193,8 +1260,11 @@ void wp_radio_link_run(wp_radio_link_t *rl) {
                     iso_done_cb(rl, iu, WP_USBIP_EPIPE, NULL);
                 } else {
                     if (!iu->is_in && !rl->windows_sends_out) rl->windows_sends_out = true;
-                    wp_iso_submit(ip, iu);
+                    int sub_err = wp_iso_submit(ip, iu);
                     ReleaseSRWLockExclusive(&rl->iso_lock);
+                    if (sub_err != 0) {
+                        iso_done_cb(rl, iu, sub_err, NULL);
+                    }
                 }
             }
             continue;
@@ -1303,6 +1373,12 @@ void wp_radio_link_run(wp_radio_link_t *rl) {
 
 void wp_radio_link_destroy(wp_radio_link_t *rl) {
     if (!rl) return;
+    if (rl->stop_ev) SetEvent(rl->stop_ev);
     wp_radio_link_close_socket(rl);
+    if (rl->helpers_done_ev) {
+        WaitForSingleObject(rl->helpers_done_ev, 5000);
+        CloseHandle(rl->helpers_done_ev);
+    }
+    if (rl->stop_ev) CloseHandle(rl->stop_ev);
     free(rl);
 }

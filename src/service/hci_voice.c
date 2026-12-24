@@ -61,32 +61,33 @@ static void hold_gateway(wp_hci_link_t *link, DWORD delay_ms) {
 
 static unsigned __stdcall recheck_gateway_thread(void *arg) {
     recheck_ctx_t *rc = (recheck_ctx_t *)arg;
-    Sleep(rc->delay_ms);
-    if (!InterlockedCompareExchange(&rc->p->shutting_down, 0, 0)) {
-        AcquireSRWLockExclusive(&rc->p->gate);
-        check_gateway_locked(rc->p, rc->address);
-        ReleaseSRWLockExclusive(&rc->p->gate);
+    wp_hci_proxy_t *p = rc->p;
+    if (hci_timer_wait(p, rc->delay_ms)) {
+        AcquireSRWLockExclusive(&p->gate);
+        check_gateway_locked(p, rc->address);
+        ReleaseSRWLockExclusive(&p->gate);
     }
     free(rc);
+    hci_timer_leave(p);
     return 0;
 }
 
 static void schedule_recheck(wp_hci_proxy_t *p, uint64_t address, DWORD delay_ms) {
+    if (!hci_timer_enter(p)) return;
     recheck_ctx_t *rc = (recheck_ctx_t *)malloc(sizeof(*rc));
-    if (!rc) return;
+    if (!rc) { hci_timer_leave(p); return; }
     rc->p = p;
     rc->address = address;
     rc->delay_ms = delay_ms;
     HANDLE t = (HANDLE)_beginthreadex(NULL, 0, recheck_gateway_thread, rc, 0, NULL);
     if (t) CloseHandle(t);
-    else free(rc);
+    else { free(rc); hci_timer_leave(p); }
 }
 
 static unsigned __stdcall voice_timeout_thread(void *arg) {
     voice_timeout_ctx_t *tc = (voice_timeout_ctx_t *)arg;
-    Sleep(tc->delay_ms);
     wp_hci_proxy_t *p = tc->p;
-    if (!InterlockedCompareExchange(&p->shutting_down, 0, 0)) {
+    if (hci_timer_wait(p, tc->delay_ms)) {
         AcquireSRWLockExclusive(&p->gate);
         wp_hci_link_t *link = hci_find_link_by_handle(p, tc->handle);
         if (link && link->address == tc->address && link->voice == tc->v && tc->v->generation == tc->generation) {
@@ -108,13 +109,15 @@ static unsigned __stdcall voice_timeout_thread(void *arg) {
         ReleaseSRWLockExclusive(&p->gate);
     }
     free(tc);
+    hci_timer_leave(p);
     return 0;
 }
 
 static void schedule_voice_timeout(wp_hci_proxy_t *p, wp_hci_link_t *link, wp_voice_link_t *v,
                                    int generation, DWORD delay_ms, const char *why) {
+    if (!hci_timer_enter(p)) return;
     voice_timeout_ctx_t *tc = (voice_timeout_ctx_t *)malloc(sizeof(*tc));
-    if (!tc) return;
+    if (!tc) { hci_timer_leave(p); return; }
     tc->p = p;
     tc->handle = link->handle;
     tc->address = link->address;
@@ -124,7 +127,7 @@ static void schedule_voice_timeout(wp_hci_proxy_t *p, wp_hci_link_t *link, wp_vo
     strncpy_s(tc->why, sizeof(tc->why), why, _TRUNCATE);
     HANDLE t = (HANDLE)_beginthreadex(NULL, 0, voice_timeout_thread, tc, 0, NULL);
     if (t) CloseHandle(t);
-    else free(tc);
+    else { free(tc); hci_timer_leave(p); }
 }
 
 bool wp_hci_own_command_pending(wp_hci_proxy_t *p) {

@@ -381,7 +381,11 @@ static void render_update_banner(cui_ctx *ui, wp_ui_model_t *m, const wp_ui_acti
     btns.gap = 8.0f;
     cui_box_begin(ui, &btns);
     if (m->update.status == WP_UPD_IDLE || m->update.status == WP_UPD_READY) {
-        if (wp_ui_btn(ui, "upd_now", "Update now", WP_BTN_PRIMARY, WP_ICO_DOWNLOAD,
+#ifndef XPODS_SIGNER_THUMBPRINT
+#define XPODS_SIGNER_THUMBPRINT ""
+#endif
+        const char *upd_label = (sizeof(XPODS_SIGNER_THUMBPRINT) == 65) ? "Update now" : "Download update";
+        if (wp_ui_btn(ui, "upd_now", upd_label, WP_BTN_PRIMARY, WP_ICO_DOWNLOAD,
                       false, false, false, false, pal)) {
             if (act && act->update_now) act->update_now(act->ctx);
         }

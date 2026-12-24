@@ -726,7 +726,16 @@ static void test_aap_session(void) {
     CHECK(wp_ds_get_listening_mode(&st, &lm) && lm == WP_LM_NC);
     CHECK(wp_settings_has_keys(settings, mac));
 
-    wp_aap_session_destroy(s);
+    wp_aap_session_add_ref(s);
+    wp_aap_session_close(s);
+    /* Session remains readable while caller holds extra ref. */
+    wp_device_state_t st_after_close;
+    wp_aap_session_get_state(s, &st_after_close);
+    CHECK(st_after_close.status == WP_SESSION_READY);
+    /* Idempotent close + balanced release frees cleanly. */
+    wp_aap_session_close(s);
+    wp_aap_session_release(s);
+    wp_aap_session_release(s);
     WaitForSingleObject(srv_th, 3000);
     CloseHandle(srv_th);
     CloseHandle(ms.ready_ev);

@@ -4,6 +4,7 @@
 #include "service/hfp_ag.h"
 #include "service/hci_proxy.h"
 #include "service/usbip.h"
+#include "service/winusb_io.h"
 #include "xpods_native.h"
 #include <cui/cui.h>
 #include <cui/cui_render.h>
@@ -178,11 +179,47 @@ static void test_cui_sw_headless(void) {
     printf("[PASS] yappologistic/CUI headless SW render (%d lit pixels)\n", non_zero);
 }
 
+static void test_security_and_refcount_regressions(void) {
+    /* 1. Link key redaction includes Write_Stored_Link_Key (0x0C11). */
+    CHECK(wp_hci_opcode_carries_key(0x0C11u), "0x0C11 redacted");
+    CHECK(wp_hci_opcode_carries_key(0x040Bu), "0x040B redacted");
+    CHECK(!wp_hci_opcode_carries_key(0x0C03u), "HCI_Reset not redacted");
+
+    /* 2. URB refcounting keeps URB alive until final wp_urb_free. */
+    wp_urb_t *u = wp_urb_alloc();
+    CHECK(u != NULL && u->refcount == 1, "URB starts with refcount 1");
+    u->data = (uint8_t *)malloc(16);
+    CHECK(u->data != NULL, "URB payload allocated");
+    wp_urb_add_ref(u);
+    CHECK(u->refcount == 2, "URB refcount incremented to 2");
+    wp_urb_free(u);
+    CHECK(u->refcount == 1 && u->data != NULL, "URB alive after first release");
+    wp_urb_free(u);
+
+    /* 3. AAP open cancel + link-drop cleanup leaves no busy leak and tears down cleanly. */
+    wp_hci_callbacks_t cbs = {0};
+    wp_hci_proxy_t *p = wp_hci_create(&cbs);
+    CHECK(p != NULL, "hci create for AAP refcount test");
+    uint8_t conn[13] = { 0x03, 0x0B, 0x00, 0x55, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x00 };
+    wp_hci_feed_events(p, conn, sizeof(conn), true);
+    HANDLE cancel = CreateEventW(NULL, TRUE, TRUE, NULL);
+    wp_aap_channel_t *ch = NULL;
+    int err = wp_hci_open_aap(p, 0xFFEEDDCCBBAAULL, cancel, &ch);
+    CHECK(err != 0 && ch == NULL, "cancelled open fails cleanly");
+    /* A second attempt must not return WP_ERR_BUSY. */
+    int err2 = wp_hci_open_aap(p, 0xFFEEDDCCBBAAULL, cancel, &ch);
+    CHECK(err2 == err && ch == NULL, "second open after cancel is not busy");
+    CloseHandle(cancel);
+    wp_hci_destroy(p);
+    printf("[PASS] security_and_refcount_regressions\n");
+}
+
 int main(void) {
     test_pipe_proto();
     test_rfcomm();
     test_hfp_ag();
     test_hci_proxy();
+    test_security_and_refcount_regressions();
     test_jitter_native();
     test_cui_sw_headless();
     if (g_failures == 0) {

@@ -4,7 +4,7 @@ set(XPODS_VERSION_OVERRIDE "" CACHE STRING "Override project version (X.Y.Z)")
 if(XPODS_VERSION_OVERRIDE)
     set(_XPODS_PROJECT_VERSION "${XPODS_VERSION_OVERRIDE}")
 else()
-    set(_XPODS_PROJECT_VERSION "1.0.0")
+    set(_XPODS_PROJECT_VERSION "1.0.1")
 endif()
 
 project(xpods

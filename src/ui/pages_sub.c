@@ -480,8 +480,12 @@ static void page_windows(cui_ctx *ui, wp_ui_model_t *m, const wp_ui_actions_t *a
     }
     cui_box ubtns = {0}; ubtns.dir = CUI_ROW; ubtns.gap = 8.0f;
     cui_box_begin(ui, &ubtns);
+#ifndef XPODS_SIGNER_THUMBPRINT
+#define XPODS_SIGNER_THUMBPRINT ""
+#endif
+    bool signed_updates = (sizeof(XPODS_SIGNER_THUMBPRINT) == 65);
     if (m->update.available[0] && (m->update.status == WP_UPD_IDLE || m->update.status == WP_UPD_READY)) {
-        if (wp_ui_btn(ui, "win_upd_now", "Update now", WP_BTN_PRIMARY, WP_ICO_DOWNLOAD,
+        if (wp_ui_btn(ui, "win_upd_now", signed_updates ? "Update now" : "Download update", WP_BTN_PRIMARY, WP_ICO_DOWNLOAD,
                       false, false, false, false, pal)) {
             if (act && act->update_now) act->update_now(act->ctx);
         }
@@ -502,9 +506,12 @@ static void page_windows(cui_ctx *ui, wp_ui_model_t *m, const wp_ui_actions_t *a
 
     wp_ui_row_sep(ui, pal);
     if (wp_ui_switch_row(ui, "win_auto_upd", "Update automatically",
-                         "Downloads new versions in the background and installs them the next time XPods starts.",
-                         m->update.auto_update, false, false, pal)) {
-        if (act && act->set_auto_update) act->set_auto_update(act->ctx, !m->update.auto_update);
+                         signed_updates
+                             ? "Downloads new versions in the background and installs them the next time XPods starts."
+                             : "Disabled for unsigned builds. Updates open in your browser for manual installation.",
+                         signed_updates ? m->update.auto_update : false,
+                         !signed_updates, false, pal)) {
+        if (signed_updates && act && act->set_auto_update) act->set_auto_update(act->ctx, !m->update.auto_update);
     }
     wp_ui_list_end(ui);
 }

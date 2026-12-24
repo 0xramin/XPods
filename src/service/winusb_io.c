@@ -39,12 +39,20 @@ void wp_iso_result_free(wp_iso_result_t *r) {
 
 wp_urb_t *wp_urb_alloc(void) {
     wp_urb_t *u = (wp_urb_t *)calloc(1, sizeof(*u));
-    if (u) InitializeSRWLock(&u->lock);
+    if (u) {
+        InitializeSRWLock(&u->lock);
+        u->refcount = 1;
+    }
     return u;
+}
+
+void wp_urb_add_ref(wp_urb_t *u) {
+    if (u) InterlockedIncrement(&u->refcount);
 }
 
 void wp_urb_free(wp_urb_t *u) {
     if (!u) return;
+    if (InterlockedDecrement(&u->refcount) != 0) return;
     free(u->data);
     free(u->iso_desc);
     if (u->frags) {
@@ -600,14 +608,16 @@ static DWORD iso_start(wp_iso_pipe_t *ip, wp_urb_t *u, int slot, ULONG offset, U
     return (err == ERROR_IO_PENDING) ? 0 : err;
 }
 
-void wp_iso_submit(wp_iso_pipe_t *ip, wp_urb_t *u) {
+int wp_iso_submit(wp_iso_pipe_t *ip, wp_urb_t *u) {
+    if (!ip || !u || InterlockedCompareExchange(&ip->closing, 0, 0) != 0) {
+        return WP_USBIP_EPROTO;
+    }
     int slot = ip->next_slot;
     ip->next_slot = (ip->next_slot + 1) % WP_ISO_SLOTS;
     size_t len = u->is_in ? (size_t)u->packets * (size_t)ip->bytes_per_interval : u->data_len;
     if (len > WP_ISO_SLOT_SIZE || u->packets > WP_ISO_MAX_PACKETS) {
         WP_LOG_WARN("usb", "iso 0x%02X URB too large (%zu bytes, %d packets)", ip->pipe, len, u->packets);
-        ip->done(ip->ctx, u, WP_USBIP_EOVERFLOW, NULL);
-        return;
+        return WP_USBIP_EOVERFLOW;
     }
 
     OVERLAPPED *ov = &ip->ov[slot];
@@ -636,8 +646,8 @@ void wp_iso_submit(wp_iso_pipe_t *ip, wp_urb_t *u) {
     if (err != 0) {
         WP_LOG_WARN("usb", "iso 0x%02X submit failed, error %lu", ip->pipe, err);
         InterlockedExchange(&ip->streaming, 0);
-        ip->done(ip->ctx, u, WP_USBIP_EPROTO, NULL);
-        return;
+        u->ov = NULL;
+        return WP_USBIP_EPROTO;
     }
 
     InterlockedExchange(&ip->streaming, 1);
@@ -651,8 +661,12 @@ void wp_iso_submit(wp_iso_pipe_t *ip, wp_urb_t *u) {
         ip->jobs[idx].end_frame = end_frame;
         ip->q_count++;
         WakeConditionVariable(&ip->q_cv);
+        ReleaseSRWLockExclusive(&ip->q_lock);
+        return 0;
     }
     ReleaseSRWLockExclusive(&ip->q_lock);
+    WP_LOG_WARN("usb", "iso 0x%02X queue full", ip->pipe);
+    return WP_USBIP_EPROTO;
 }
 
 void wp_iso_cancel(wp_iso_pipe_t *ip, wp_urb_t *u) {

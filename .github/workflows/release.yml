@@ -9,7 +9,7 @@ on:
       version:
         description: 'Release version (e.g. 1.0.0 or v1.0.1)'
         required: true
-        default: '1.0.0'
+        default: '1.0.1'
 
 permissions:
   contents: write
@@ -30,8 +30,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           Get-ChildItem -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-          $ref = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "main" } else { "${{ github.ref_name }}" }
+          $ref = "${{ github.ref_name }}"
           git clone --depth=1 --branch $ref "https://x-access-token:$env:GITHUB_TOKEN@github.com/${{ github.repository }}.git" .
+          $commit = (git rev-parse HEAD).Trim()
+          "XPODS_COMMIT=$commit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           git log -1 --oneline
 
       - name: Resolve release version
@@ -52,7 +54,7 @@ jobs:
           Write-Host "Building XPods $ver (tag $tag)"
 
       - name: Set up Python 3.11 (for ONNX export & Meson)
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
 
@@ -71,7 +73,7 @@ jobs:
           }
 
       - name: Cache prebuilt native DLLs, models, and USBip
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             .build/native/bin
@@ -91,6 +93,9 @@ jobs:
           if (-not (Test-Path $setup)) {
             throw "Expected installer not found: $setup"
           }
+          if (-not (Test-Path ".build\portable\deps\USBip-0.9.8.1-x64.exe")) {
+            throw "Portable staging is missing deps\USBip-0.9.8.1-x64.exe"
+          }
           $portableZip = "dist\XPods-v$ver-Portable-x64.zip"
           Compress-Archive -Path ".build\portable\*" -DestinationPath $portableZip -Force
           $hashes = foreach ($f in @($setup, $portableZip)) {
@@ -101,9 +106,10 @@ jobs:
           Get-ChildItem dist | Format-Table Name, Length -AutoSize
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ env.XPODS_TAG }}
+          target_commitish: ${{ env.XPODS_COMMIT }}
           name: XPods ${{ env.XPODS_TAG }}
           generate_release_notes: true
           files: |

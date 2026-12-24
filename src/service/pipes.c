@@ -4,8 +4,9 @@
 #include <sddl.h>
 #include <process.h>
 
-#define WP_PIPE_SDDL_W L"D:(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019f;;;IU)"
+#define WP_PIPE_SDDL_W L"D:(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100183;;;IU)"
 #define WP_MAX_STATUS_CLIENTS 64
+#define WP_MAX_TRACKED_CLIENTS 64
 
 struct wp_pipe_servers {
     wp_pipe_host_t host;
@@ -16,6 +17,11 @@ struct wp_pipe_servers {
     HANDLE mic_thread;
     HANDLE status_thread;
 
+    SRWLOCK clients_lock;
+    HANDLE client_pipes[WP_MAX_TRACKED_CLIENTS];
+    volatile LONG active_clients;
+    HANDLE clients_done_ev;
+
     SRWLOCK mic_lock;
     HANDLE mic_client;
 
@@ -24,7 +30,86 @@ struct wp_pipe_servers {
     size_t status_count;
 };
 
-static HANDLE create_pipe_instance(const wchar_t *pipe_path, DWORD max_instances, DWORD out_buf, DWORD *out_err) {
+static bool client_enter(wp_pipe_servers_t *ps, HANDLE pipe) {
+    if (!ps || InterlockedCompareExchange(&ps->stopping, 0, 0) != 0) return false;
+    if (InterlockedIncrement(&ps->active_clients) == 1 && ps->clients_done_ev) {
+        ResetEvent(ps->clients_done_ev);
+    }
+    if (InterlockedCompareExchange(&ps->stopping, 0, 0) != 0) {
+        if (InterlockedDecrement(&ps->active_clients) == 0 && ps->clients_done_ev) {
+            SetEvent(ps->clients_done_ev);
+        }
+        return false;
+    }
+    AcquireSRWLockExclusive(&ps->clients_lock);
+    for (size_t i = 0; i < WP_MAX_TRACKED_CLIENTS; i++) {
+        if (ps->client_pipes[i] == INVALID_HANDLE_VALUE) {
+            ps->client_pipes[i] = pipe;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&ps->clients_lock);
+    return true;
+}
+
+static void client_leave(wp_pipe_servers_t *ps, HANDLE pipe) {
+    if (!ps) return;
+    AcquireSRWLockExclusive(&ps->clients_lock);
+    for (size_t i = 0; i < WP_MAX_TRACKED_CLIENTS; i++) {
+        if (ps->client_pipes[i] == pipe) {
+            ps->client_pipes[i] = INVALID_HANDLE_VALUE;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&ps->clients_lock);
+    if (InterlockedDecrement(&ps->active_clients) == 0 && ps->clients_done_ev) {
+        SetEvent(ps->clients_done_ev);
+    }
+}
+
+static bool token_is_admin_or_system(HANDLE tok) {
+    WELL_KNOWN_SID_TYPE types[2] = { WinBuiltinAdministratorsSid, WinLocalSystemSid };
+    for (int i = 0; i < 2; i++) {
+        BYTE sid_buf[SECURITY_MAX_SID_SIZE];
+        DWORD sid_sz = sizeof(sid_buf);
+        if (CreateWellKnownSid(types[i], NULL, sid_buf, &sid_sz)) {
+            BOOL member = FALSE;
+            if (CheckTokenMembership(tok, sid_buf, &member) && member) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool authorize_pipe_client(HANDLE pipe, const char *name) {
+    ULONG client_sid = 0xFFFFFFFFu;
+    DWORD active_sid = WTSGetActiveConsoleSessionId();
+    if (GetNamedPipeClientSessionId(pipe, &client_sid) &&
+        active_sid != 0xFFFFFFFFu && client_sid == active_sid) {
+        return true;
+    }
+
+    bool allowed = false;
+    if (ImpersonateNamedPipeClient(pipe)) {
+        HANDLE tok = NULL;
+        if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok)) {
+            RevertToSelf();
+            allowed = token_is_admin_or_system(tok);
+            CloseHandle(tok);
+        } else {
+            RevertToSelf();
+        }
+    }
+    if (!allowed) {
+        WP_LOG_WARN("pipe", "%s: rejected client from session %lu (active console %lu)",
+                    name, (unsigned long)client_sid, (unsigned long)active_sid);
+    }
+    return allowed;
+}
+
+static HANDLE create_pipe_instance(const wchar_t *pipe_path, DWORD max_instances, DWORD out_buf,
+                                   bool first_instance, DWORD *out_err) {
     PSECURITY_DESCRIPTOR sd = NULL;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(WP_PIPE_SDDL_W, SDDL_REVISION_1, &sd, NULL)) {
         if (out_err) *out_err = GetLastError();
@@ -35,9 +120,12 @@ static HANDLE create_pipe_instance(const wchar_t *pipe_path, DWORD max_instances
     sa.lpSecurityDescriptor = sd;
     sa.bInheritHandle = FALSE;
 
+    DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if (first_instance) open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+
     HANDLE h = CreateNamedPipeW(
         pipe_path,
-        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        open_mode,
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         max_instances,
         out_buf,
@@ -207,6 +295,7 @@ static unsigned __stdcall aap_writer_thread(void *arg) {
         if (!ok) break;
     }
 
+    if (ps->host.aap_release) ps->host.aap_release(ps->host.hci, ch);
     CloseHandle(pipe);
     free(wc);
     return 0;
@@ -222,9 +311,7 @@ static unsigned __stdcall aap_client_thread(void *arg) {
     int n = read_message_ov(pipe, buf, sizeof(buf), ps->stop_event, 5000);
     if (n != 10 || buf[0] != 'A' || buf[1] != 'P') {
         WP_LOG_WARN("aap", "bad first message (%d bytes)", n);
-        DisconnectNamedPipe(pipe);
-        CloseHandle(pipe);
-        return 0;
+        goto done;
     }
 
     uint64_t address = wp_get_u64_le(buf + 2);
@@ -241,34 +328,32 @@ static unsigned __stdcall aap_client_thread(void *arg) {
     wp_put_u32_le(reply + 1, (uint32_t)err);
     if (!write_message_ov(pipe, reply, sizeof(reply), 5000)) {
         if (ch && ps->host.aap_close) ps->host.aap_close(ps->host.hci, ch);
-        DisconnectNamedPipe(pipe);
-        CloseHandle(pipe);
-        return 0;
+        goto done;
     }
 
-    if (!ch) {
-        DisconnectNamedPipe(pipe);
-        CloseHandle(pipe);
-        return 0;
-    }
+    if (!ch) goto done;
 
     aap_writer_ctx_t *wc = (aap_writer_ctx_t *)calloc(1, sizeof(*wc));
     if (!wc) {
-        ps->host.aap_close(ps->host.hci, ch);
-        DisconnectNamedPipe(pipe);
-        CloseHandle(pipe);
-        return 0;
+        if (ps->host.aap_close) ps->host.aap_close(ps->host.hci, ch);
+        goto done;
     }
     HANDLE writer_pipe = INVALID_HANDLE_VALUE;
-    DuplicateHandle(GetCurrentProcess(), pipe, GetCurrentProcess(), &writer_pipe, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    if (!DuplicateHandle(GetCurrentProcess(), pipe, GetCurrentProcess(), &writer_pipe, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        free(wc);
+        if (ps->host.aap_close) ps->host.aap_close(ps->host.hci, ch);
+        goto done;
+    }
     wc->ps = ps;
     wc->pipe = writer_pipe;
     wc->ch = ch;
+    if (ps->host.aap_add_ref) ps->host.aap_add_ref(ps->host.hci, ch);
 
     HANDLE wt = (HANDLE)_beginthreadex(NULL, 0, aap_writer_thread, wc, 0, NULL);
     if (wt) {
         SetThreadPriority(wt, THREAD_PRIORITY_HIGHEST);
     } else {
+        if (ps->host.aap_release) ps->host.aap_release(ps->host.hci, ch);
         CloseHandle(writer_pipe);
         free(wc);
     }
@@ -288,6 +373,8 @@ static unsigned __stdcall aap_client_thread(void *arg) {
         WaitForSingleObject(wt, 5000);
         CloseHandle(wt);
     }
+done:
+    client_leave(ps, pipe);
     DisconnectNamedPipe(pipe);
     CloseHandle(pipe);
     return 0;
@@ -295,9 +382,10 @@ static unsigned __stdcall aap_client_thread(void *arg) {
 
 static unsigned __stdcall aap_accept_thread(void *arg) {
     wp_pipe_servers_t *ps = (wp_pipe_servers_t *)arg;
+    bool first = true;
     while (!InterlockedCompareExchange(&ps->stopping, 0, 0)) {
         DWORD err = 0;
-        HANDLE pipe = create_pipe_instance(WP_PIPE_AAP_PATH_W, PIPE_UNLIMITED_INSTANCES, 4096, &err);
+        HANDLE pipe = create_pipe_instance(WP_PIPE_AAP_PATH_W, PIPE_UNLIMITED_INSTANCES, 4096, first, &err);
         if (pipe == INVALID_HANDLE_VALUE) {
             if (err == ERROR_ACCESS_DENIED) {
                 WP_LOG_WARN("pipe", "XPods.Aap: pipe name taken; retrying");
@@ -307,12 +395,25 @@ static unsigned __stdcall aap_accept_thread(void *arg) {
             }
             continue;
         }
+        first = false;
         if (!wait_for_client(pipe, ps->stop_event)) {
+            CloseHandle(pipe);
+            continue;
+        }
+        if (!authorize_pipe_client(pipe, "XPods.Aap")) {
+            DisconnectNamedPipe(pipe);
+            CloseHandle(pipe);
+            continue;
+        }
+        if (!client_enter(ps, pipe)) {
+            DisconnectNamedPipe(pipe);
             CloseHandle(pipe);
             continue;
         }
         aap_client_ctx_t *cc = (aap_client_ctx_t *)malloc(sizeof(*cc));
         if (!cc) {
+            client_leave(ps, pipe);
+            DisconnectNamedPipe(pipe);
             CloseHandle(pipe);
             continue;
         }
@@ -320,7 +421,7 @@ static unsigned __stdcall aap_accept_thread(void *arg) {
         cc->pipe = pipe;
         HANDLE t = (HANDLE)_beginthreadex(NULL, 0, aap_client_thread, cc, 0, NULL);
         if (t) CloseHandle(t);
-        else { free(cc); CloseHandle(pipe); }
+        else { free(cc); client_leave(ps, pipe); DisconnectNamedPipe(pipe); CloseHandle(pipe); }
     }
     return 0;
 }
@@ -347,9 +448,10 @@ static unsigned __stdcall mic_accept_thread(void *arg) {
     uint8_t *buf = (uint8_t *)malloc(WP_MAX_PIPE_MSG);
     if (!buf) return 0;
 
+    bool first = true;
     while (!InterlockedCompareExchange(&ps->stopping, 0, 0)) {
         DWORD err = 0;
-        HANDLE pipe = create_pipe_instance(WP_PIPE_MIC_PATH_W, 1, (1u << 17), &err);
+        HANDLE pipe = create_pipe_instance(WP_PIPE_MIC_PATH_W, 1, (1u << 17), first, &err);
         if (pipe == INVALID_HANDLE_VALUE) {
             if (err == ERROR_ACCESS_DENIED) {
                 WP_LOG_WARN("pipe", "XPods.Mic: pipe name taken; retrying");
@@ -359,7 +461,13 @@ static unsigned __stdcall mic_accept_thread(void *arg) {
             }
             continue;
         }
+        first = false;
         if (!wait_for_client(pipe, ps->stop_event)) {
+            CloseHandle(pipe);
+            continue;
+        }
+        if (!authorize_pipe_client(pipe, "XPods.Mic")) {
+            DisconnectNamedPipe(pipe);
             CloseHandle(pipe);
             continue;
         }
@@ -541,6 +649,7 @@ static unsigned __stdcall status_client_thread(void *arg) {
     }
     ReleaseSRWLockExclusive(&ps->status_lock);
 
+    client_leave(ps, pipe);
     DisconnectNamedPipe(pipe);
     CloseHandle(pipe);
     return 0;
@@ -548,9 +657,10 @@ static unsigned __stdcall status_client_thread(void *arg) {
 
 static unsigned __stdcall status_accept_thread(void *arg) {
     wp_pipe_servers_t *ps = (wp_pipe_servers_t *)arg;
+    bool first = true;
     while (!InterlockedCompareExchange(&ps->stopping, 0, 0)) {
         DWORD err = 0;
-        HANDLE pipe = create_pipe_instance(WP_PIPE_STATUS_PATH_W, PIPE_UNLIMITED_INSTANCES, (1u << 17), &err);
+        HANDLE pipe = create_pipe_instance(WP_PIPE_STATUS_PATH_W, PIPE_UNLIMITED_INSTANCES, (1u << 17), first, &err);
         if (pipe == INVALID_HANDLE_VALUE) {
             if (err == ERROR_ACCESS_DENIED) {
                 WP_LOG_WARN("pipe", "XPods.Service: pipe name taken; retrying");
@@ -560,12 +670,25 @@ static unsigned __stdcall status_accept_thread(void *arg) {
             }
             continue;
         }
+        first = false;
         if (!wait_for_client(pipe, ps->stop_event)) {
+            CloseHandle(pipe);
+            continue;
+        }
+        if (!authorize_pipe_client(pipe, "XPods.Service")) {
+            DisconnectNamedPipe(pipe);
+            CloseHandle(pipe);
+            continue;
+        }
+        if (!client_enter(ps, pipe)) {
+            DisconnectNamedPipe(pipe);
             CloseHandle(pipe);
             continue;
         }
         status_client_ctx_t *sc = (status_client_ctx_t *)malloc(sizeof(*sc));
         if (!sc) {
+            client_leave(ps, pipe);
+            DisconnectNamedPipe(pipe);
             CloseHandle(pipe);
             continue;
         }
@@ -573,7 +696,7 @@ static unsigned __stdcall status_accept_thread(void *arg) {
         sc->pipe = pipe;
         HANDLE t = (HANDLE)_beginthreadex(NULL, 0, status_client_thread, sc, 0, NULL);
         if (t) CloseHandle(t);
-        else { free(sc); CloseHandle(pipe); }
+        else { free(sc); client_leave(ps, pipe); DisconnectNamedPipe(pipe); CloseHandle(pipe); }
     }
     return 0;
 }
@@ -583,6 +706,9 @@ wp_pipe_servers_t *wp_pipe_servers_start(const wp_pipe_host_t *host) {
     if (!ps) return NULL;
     if (host) ps->host = *host;
     ps->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    InitializeSRWLock(&ps->clients_lock);
+    for (size_t i = 0; i < WP_MAX_TRACKED_CLIENTS; i++) ps->client_pipes[i] = INVALID_HANDLE_VALUE;
+    ps->clients_done_ev = CreateEventW(NULL, TRUE, TRUE, NULL);
     InitializeSRWLock(&ps->mic_lock);
     ps->mic_client = INVALID_HANDLE_VALUE;
     InitializeSRWLock(&ps->status_lock);
@@ -604,6 +730,19 @@ void wp_pipe_servers_stop(wp_pipe_servers_t *ps) {
             WaitForSingleObject(threads[i], 5000);
             CloseHandle(threads[i]);
         }
+    }
+
+    AcquireSRWLockShared(&ps->clients_lock);
+    for (size_t i = 0; i < WP_MAX_TRACKED_CLIENTS; i++) {
+        if (ps->client_pipes[i] != INVALID_HANDLE_VALUE) {
+            CancelIoEx(ps->client_pipes[i], NULL);
+        }
+    }
+    ReleaseSRWLockShared(&ps->clients_lock);
+
+    if (ps->clients_done_ev) {
+        WaitForSingleObject(ps->clients_done_ev, 5000);
+        CloseHandle(ps->clients_done_ev);
     }
     if (ps->stop_event) CloseHandle(ps->stop_event);
     free(ps);

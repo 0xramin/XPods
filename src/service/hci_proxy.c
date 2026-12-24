@@ -256,6 +256,39 @@ void hci_aap_add_ref(wp_aap_channel_t *ch) {
     if (ch) InterlockedIncrement(&ch->refcount);
 }
 
+void wp_hci_aap_add_ref(wp_aap_channel_t *ch) {
+    hci_aap_add_ref(ch);
+}
+
+void wp_hci_aap_release(wp_aap_channel_t *ch) {
+    hci_aap_release(ch);
+}
+
+bool hci_timer_enter(wp_hci_proxy_t *p) {
+    if (!p || InterlockedCompareExchange(&p->shutting_down, 0, 0) != 0) return false;
+    if (InterlockedIncrement(&p->active_timers) == 1 && p->timers_done_ev) {
+        ResetEvent(p->timers_done_ev);
+    }
+    if (InterlockedCompareExchange(&p->shutting_down, 0, 0) != 0) {
+        hci_timer_leave(p);
+        return false;
+    }
+    return true;
+}
+
+void hci_timer_leave(wp_hci_proxy_t *p) {
+    if (!p) return;
+    if (InterlockedDecrement(&p->active_timers) == 0 && p->timers_done_ev) {
+        SetEvent(p->timers_done_ev);
+    }
+}
+
+bool hci_timer_wait(wp_hci_proxy_t *p, DWORD ms) {
+    if (!p || !p->stop_event) return false;
+    return WaitForSingleObject(p->stop_event, ms) == WAIT_TIMEOUT &&
+           InterlockedCompareExchange(&p->shutting_down, 0, 0) == 0;
+}
+
 void hci_aap_release(wp_aap_channel_t *ch) {
     if (!ch) return;
     if (InterlockedDecrement(&ch->refcount) == 0) {
@@ -518,7 +551,12 @@ void wp_hci_aap_msg_sent(wp_hci_proxy_t *p, wp_aap_channel_t *ch, uint8_t *msg, 
 
 static bool carries_key(uint16_t op) {
     return op == 0x040Bu || op == 0x040Du || op == 0x0430u || op == 0x0445u ||
+           op == 0x0C11u ||
            op == 0x2017u || op == 0x2019u || op == 0x201Au || op == 0x2027u;
+}
+
+bool wp_hci_opcode_carries_key(uint16_t op) {
+    return carries_key(op);
 }
 
 static bool answer_carries_secret(uint16_t op) {
@@ -735,19 +773,20 @@ static void connect_aap_locked(wp_hci_proxy_t *p, wp_aap_channel_t *ch) {
 }
 
 static void drop_channel_locked(wp_aap_channel_t *ch) {
+    ch->is_open = false;
     if (ch->link && ch->link->aap == ch) {
         ch->link->aap = NULL;
         ch->link->mic_streaming = false;
         ch->link->mic_reported = false;
+        hci_aap_release(ch);
     }
-    ch->is_open = false;
 }
 
 static void end_channel_locked(wp_hci_link_t *link, int error) {
     if (link->aap) {
         wp_aap_channel_t *ch = link->aap;
-        drop_channel_locked(ch);
         aap_end(ch, error);
+        drop_channel_locked(ch);
     }
 }
 
@@ -811,27 +850,29 @@ typedef struct decline_timeout_ctx {
 
 static unsigned __stdcall decline_timeout_thread(void *arg) {
     decline_timeout_ctx_t *tc = (decline_timeout_ctx_t *)arg;
-    Sleep(tc->delay_ms);
-    if (!InterlockedCompareExchange(&tc->p->shutting_down, 0, 0)) {
-        AcquireSRWLockExclusive(&tc->p->gate);
-        wp_hci_link_t *link = hci_find_link_by_handle(tc->p, tc->handle);
+    wp_hci_proxy_t *p = tc->p;
+    if (hci_timer_wait(p, tc->delay_ms)) {
+        AcquireSRWLockExclusive(&p->gate);
+        wp_hci_link_t *link = hci_find_link_by_handle(p, tc->handle);
         if (link && link->address == tc->address && link->decline == tc->d &&
             tc->d->step != WP_DECLINE_CLOSING &&
             !(tc->d->has_gateway && tc->d->step == WP_DECLINE_OPEN)) {
             char mac[13];
             wp_format_mac_compact(link->address, mac);
             WP_LOG_WARN("hfp", "%s: Hands-Free decline timed out (step %d): closing", mac, (int)tc->d->step);
-            hci_close_decline_locked(tc->p, link, tc->d);
+            hci_close_decline_locked(p, link, tc->d);
         }
-        ReleaseSRWLockExclusive(&tc->p->gate);
+        ReleaseSRWLockExclusive(&p->gate);
     }
     free(tc);
+    hci_timer_leave(p);
     return 0;
 }
 
 static void schedule_decline_timeout(wp_hci_proxy_t *p, wp_hci_link_t *link, wp_hf_decline_t *d, DWORD delay_ms) {
+    if (!hci_timer_enter(p)) return;
     decline_timeout_ctx_t *tc = (decline_timeout_ctx_t *)malloc(sizeof(*tc));
-    if (!tc) return;
+    if (!tc) { hci_timer_leave(p); return; }
     tc->p = p;
     tc->handle = link->handle;
     tc->address = link->address;
@@ -839,7 +880,7 @@ static void schedule_decline_timeout(wp_hci_proxy_t *p, wp_hci_link_t *link, wp_
     tc->delay_ms = delay_ms;
     HANDLE t = (HANDLE)_beginthreadex(NULL, 0, decline_timeout_thread, tc, 0, NULL);
     if (t) CloseHandle(t);
-    else free(tc);
+    else { free(tc); hci_timer_leave(p); }
 }
 
 void hci_connect_decline_locked(wp_hci_proxy_t *p, wp_hci_link_t *link, wp_hf_decline_t *d) {
@@ -1046,8 +1087,8 @@ static void on_signaling_locked(wp_hci_proxy_t *p, wp_hci_link_t *link, const ui
             }
             if (result != 0u) {
                 WP_LOG_WARN("aap", "%s: connection refused, result %u", mac, result);
-                drop_channel_locked(ch);
                 aap_end(ch, (int)WP_ERR_REFUSED);
+                drop_channel_locked(ch);
                 return;
             }
             ch->remote_cid = wp_get_u16_le(d);
@@ -1105,8 +1146,8 @@ static void on_signaling_locked(wp_hci_proxy_t *p, wp_hci_link_t *link, const ui
                 uint8_t cids[4];
                 put_cids(cids, ch->remote_cid, ch->local_cid);
                 signal_locked(p, link, NULL, 0x06u, cids, sizeof(cids), ch->local_cid);
-                drop_channel_locked(ch);
                 aap_end(ch, (int)WP_ERR_REFUSED);
+                drop_channel_locked(ch);
                 return;
             }
             ch->local_configured = true;
@@ -1126,8 +1167,8 @@ static void on_signaling_locked(wp_hci_proxy_t *p, wp_hci_link_t *link, const ui
             put_cids(cids, ch->local_cid, ch->remote_cid);
             send_cmd_locked(p, link, 0x07u, id, cids, sizeof(cids));
             WP_LOG_INFO("aap", "%s: channel closed by AirPods", mac);
-            drop_channel_locked(ch);
             aap_end(ch, 0);
+            drop_channel_locked(ch);
         }
         break;
     case 0x07u: {
@@ -1148,8 +1189,8 @@ static void on_signaling_locked(wp_hci_proxy_t *p, wp_hci_link_t *link, const ui
         req->used = false;
         if (ch && copy.ch == ch && !ch->is_open) {
             WP_LOG_WARN("aap", "%s: command rejected", mac);
-            drop_channel_locked(ch);
             aap_end(ch, (int)WP_ERR_REFUSED);
+            drop_channel_locked(ch);
         } else if (!copy.ch && link->decline && copy.cid == link->decline->local_cid) {
             WP_LOG_WARN("hfp", "%s: Hands-Free decline command rejected", mac);
             hci_voice_decline_ended(p, link, link->decline);
@@ -1483,6 +1524,8 @@ wp_hci_proxy_t *wp_hci_create(const wp_hci_callbacks_t *cbs) {
     if (cbs) p->cbs = *cbs;
     InitializeSRWLock(&p->gate);
     InitializeConditionVariable(&p->buf_cv);
+    p->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    p->timers_done_ev = CreateEventW(NULL, TRUE, TRUE, NULL);
     p->acl_max_length = 1021;
     p->next_cid = WP_FIRST_CID;
     return p;
@@ -1491,6 +1534,16 @@ wp_hci_proxy_t *wp_hci_create(const wp_hci_callbacks_t *cbs) {
 void wp_hci_destroy(wp_hci_proxy_t *p) {
     if (!p) return;
     InterlockedExchange(&p->shutting_down, 1);
+    if (p->stop_event) SetEvent(p->stop_event);
+    if (p->timers_done_ev) {
+        WaitForSingleObject(p->timers_done_ev, 5000);
+        CloseHandle(p->timers_done_ev);
+        p->timers_done_ev = NULL;
+    }
+    if (p->stop_event) {
+        CloseHandle(p->stop_event);
+        p->stop_event = NULL;
+    }
     AcquireSRWLockExclusive(&p->gate);
     reset_locked(p, "proxy destroy", true);
     ReleaseSRWLockExclusive(&p->gate);
@@ -1944,7 +1997,6 @@ int wp_hci_open_aap(wp_hci_proxy_t *p, uint64_t address, HANDLE cancel_event, wp
     if (err != 0) {
         WP_LOG_WARN("aap", "%s: channel not opened, error %d", mac, err);
         wp_hci_close_aap(p, ch);
-        hci_aap_release(ch);
         return err;
     }
     WP_LOG_INFO("aap", "%s: channel open (local 0x%04X, remote 0x%04X)", mac, ch->local_cid, ch->remote_cid);
@@ -1986,20 +2038,18 @@ void wp_hci_close_aap(wp_hci_proxy_t *p, wp_aap_channel_t *ch) {
     if (link && ((link->voice && link->voice->owner == ch) || link->voice_wanted == ch)) {
         hci_voice_stop(p, link, "the app closed its channel");
     }
-    if (!link || link->aap != ch) {
-        ReleaseSRWLockExclusive(&p->gate);
-        return;
+    if (link && link->aap == ch) {
+        if (ch->remote_cid != 0 && link->used) {
+            uint8_t cids[4];
+            put_cids(cids, ch->remote_cid, ch->local_cid);
+            signal_locked(p, link, NULL, 0x06u, cids, sizeof(cids), ch->local_cid);
+        }
+        char mac[13];
+        wp_format_mac_compact(link->address, mac);
+        WP_LOG_INFO("aap", "%s: channel 0x%04X closed by app", mac, ch->local_cid);
+        aap_end(ch, 0);
+        drop_channel_locked(ch);
     }
-    if (ch->remote_cid != 0 && link->used) {
-        uint8_t cids[4];
-        put_cids(cids, ch->remote_cid, ch->local_cid);
-        signal_locked(p, link, NULL, 0x06u, cids, sizeof(cids), ch->local_cid);
-    }
-    char mac[13];
-    wp_format_mac_compact(link->address, mac);
-    WP_LOG_INFO("aap", "%s: channel 0x%04X closed by app", mac, ch->local_cid);
-    drop_channel_locked(ch);
-    aap_end(ch, 0);
     ReleaseSRWLockExclusive(&p->gate);
     hci_aap_release(ch);
 }

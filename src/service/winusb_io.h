@@ -32,6 +32,7 @@ typedef struct wp_urb {
 
     bool held;
     bool is_internal;
+    volatile LONG refcount;
     wp_hci_fragment_t *frags;
     size_t frag_count;
 } wp_urb_t;
@@ -47,6 +48,7 @@ typedef struct wp_iso_result {
 
 void wp_iso_result_free(wp_iso_result_t *r);
 wp_urb_t *wp_urb_alloc(void);
+void wp_urb_add_ref(wp_urb_t *u);
 void wp_urb_free(wp_urb_t *u);
 
 typedef struct wp_winusb_dev wp_winusb_dev_t;
@@ -84,7 +86,7 @@ wp_iso_pipe_t *wp_iso_open(wp_winusb_dev_t *dev, void *iface, uint8_t pipe,
                            wp_iso_done_cb done, void *ctx, bool continuous_out, DWORD *out_err);
 void wp_iso_close(wp_iso_pipe_t *ip);
 void *wp_iso_iface(const wp_iso_pipe_t *ip);
-void wp_iso_submit(wp_iso_pipe_t *ip, wp_urb_t *u);
+int wp_iso_submit(wp_iso_pipe_t *ip, wp_urb_t *u);
 void wp_iso_cancel(wp_iso_pipe_t *ip, wp_urb_t *u);
 
 int64_t wp_iso_now_frame(void);

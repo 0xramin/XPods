@@ -1063,7 +1063,7 @@ static void run_hotkey(wp_tray_app_t *app, int hk_id) {
         return;
     }
     const wp_ui_device_view_t *d = wp_ui_cur_device(&app->model);
-    wp_aap_session_t *sess = wp_conn_mgr_get_session(app->conn);
+    wp_aap_session_t *sess = wp_conn_mgr_acquire_session(app->conn);
 
     for (int gi = 0; gi < gcnt; gi++) {
         const wp_hk_group_t *g = &groups[gi];
@@ -1248,6 +1248,7 @@ static void run_hotkey(wp_tray_app_t *app, int hk_id) {
             show_osd(app, WP_ICO_MEDIA_ASSIST, on ? WP_OSD_ON : WP_OSD_MODE, false, "Media Assist", on ? "On" : "Off");
         }
     }
+    if (sess) wp_aap_session_release(sess);
 }
 
 /* ---- Host window callbacks ---- */
@@ -1377,8 +1378,15 @@ static void act_open_lic(void *ctx) {
 }
 static void act_open_notices(void *ctx) { (void)ctx; open_exe_file(L"THIRD-PARTY-NOTICES.txt"); }
 static void act_open_support(void *ctx) { (void)ctx; open_shell_target(WP_SUPPORT_URL); }
+static bool is_trusted_release_url(const char *url) {
+    if (!url || !url[0]) return false;
+    const char *prefix = "https://github.com/0xramin/XPods/releases/";
+    return _strnicmp(url, prefix, strlen(prefix)) == 0;
+}
+
 static void act_open_notes(void *ctx) {
     wp_tray_app_t *app = (wp_tray_app_t *)ctx;
+    if (!is_trusted_release_url(app->model.update.notes_url)) return;
     wchar_t wurl[512];
     utf8_to_wide(app->model.update.notes_url, wurl, WP_ARRAY_LEN(wurl));
     open_shell_target(wurl);
@@ -1406,16 +1414,16 @@ static void act_disconnect_dev(void *ctx) {
 }
 
 static void act_set_lm(void *ctx, wp_listening_mode_t m) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_listening_mode(s, m);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_listening_mode(s, m); wp_aap_session_release(s); }
 }
 static void act_set_ear(void *ctx, bool on) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_ear_detection(s, on);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_ear_detection(s, on); wp_aap_session_release(s); }
 }
 static void act_set_conv(void *ctx, bool on) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_conversation_awareness(s, on);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_conversation_awareness(s, on); wp_aap_session_release(s); }
 }
 static void act_set_duck(void *ctx, int pct, bool commit) {
     wp_tray_app_t *app = (wp_tray_app_t *)ctx;
@@ -1429,55 +1437,55 @@ static void act_set_duck(void *ctx, int pct, bool commit) {
     app->model.devices[app->model.selected_idx].host.duck_percent = pct;
 }
 static void act_set_one_bud(void *ctx, bool on) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_one_bud_anc(s, on);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_one_bud_anc(s, on); wp_aap_session_release(s); }
 }
 static void act_set_pvol(void *ctx, bool on) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_personalized_volume(s, on);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_personalized_volume(s, on); wp_aap_session_release(s); }
 }
 static void act_set_allow_off(void *ctx, bool on) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_allow_off(s, on);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_allow_off(s, on); wp_aap_session_release(s); }
 }
 static void act_set_hr(void *ctx, bool on) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_heart_rate(s, on);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_heart_rate(s, on); wp_aap_session_release(s); }
 }
 static void act_set_ha(void *ctx, bool on) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_hearing_aid(s, on);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_hearing_aid(s, on); wp_aap_session_release(s); }
 }
 static void act_set_ma_media(void *ctx, bool on) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_media_assist_media(s, on);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_media_assist_media(s, on); wp_aap_session_release(s); }
 }
 static void act_set_ma_calls(void *ctx, bool on) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_media_assist_calls(s, on);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_media_assist_calls(s, on); wp_aap_session_release(s); }
 }
 static void act_set_mic_side(void *ctx, wp_mic_side_t side) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_mic_side(s, side);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_mic_side(s, side); wp_aap_session_release(s); }
 }
 static void act_set_stem(void *ctx, wp_stem_modes_t modes) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_stem_modes(s, modes);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_stem_modes(s, modes); wp_aap_session_release(s); }
 }
 static void act_set_ps(void *ctx, wp_press_speed_t sp) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_press_speed(s, sp);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_press_speed(s, sp); wp_aap_session_release(s); }
 }
 static void act_set_hd(void *ctx, wp_hold_duration_t hd) {
-    wp_aap_session_t *s = wp_conn_mgr_get_session(((wp_tray_app_t *)ctx)->conn);
-    if (s) wp_aap_session_set_hold_duration(s, hd);
+    wp_aap_session_t *s = wp_conn_mgr_acquire_session(((wp_tray_app_t *)ctx)->conn);
+    if (s) { wp_aap_session_set_hold_duration(s, hd); wp_aap_session_release(s); }
 }
 static void act_set_tone(void *ctx, uint8_t vol, bool commit) {
     wp_tray_app_t *app = (wp_tray_app_t *)ctx;
     if (app->model.selected_idx >= 0) app->model.devices[app->model.selected_idx].tone_volume = vol;
     if (commit) {
-        wp_aap_session_t *s = wp_conn_mgr_get_session(app->conn);
-        if (s) wp_aap_session_set_tone_volume(s, vol);
+        wp_aap_session_t *s = wp_conn_mgr_acquire_session(app->conn);
+        if (s) { wp_aap_session_set_tone_volume(s, vol); wp_aap_session_release(s); }
     }
 }
 
@@ -1658,7 +1666,23 @@ static void act_set_accent(void *ctx, bool on) {
 }
 static void act_set_auto_upd(void *ctx, bool on) { wp_svc_status_set_auto_update(((wp_tray_app_t *)ctx)->svc_status, on); }
 static void act_chk_upd(void *ctx)              { wp_svc_status_check_update(((wp_tray_app_t *)ctx)->svc_status); }
-static void act_upd_now(void *ctx)              { wp_svc_status_update_now(((wp_tray_app_t *)ctx)->svc_status); }
+static void act_upd_now(void *ctx) {
+    wp_tray_app_t *app = (wp_tray_app_t *)ctx;
+#ifndef XPODS_SIGNER_THUMBPRINT
+#define XPODS_SIGNER_THUMBPRINT ""
+#endif
+    if (strlen(XPODS_SIGNER_THUMBPRINT) != 64) {
+        if (is_trusted_release_url(app->model.update.notes_url)) {
+            wchar_t wurl[512];
+            utf8_to_wide(app->model.update.notes_url, wurl, WP_ARRAY_LEN(wurl));
+            open_shell_target(wurl);
+        } else {
+            open_shell_target(L"https://github.com/0xramin/XPods/releases/latest");
+        }
+        return;
+    }
+    wp_svc_status_update_now(app->svc_status);
+}
 static void act_dismiss_upd(void *ctx) {
     wp_tray_app_t *app = (wp_tray_app_t *)ctx;
     wp_ui_prefs_t p = wp_settings_get_ui(app->settings);

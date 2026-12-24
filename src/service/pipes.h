@@ -21,6 +21,8 @@ typedef struct wp_pipe_host {
     /* HciProxy hooks (implemented in hci_proxy.c) */
     int  (*aap_open)(void *hci, uint64_t address, HANDLE cancel_event, void **out_ch);
     void (*aap_close)(void *hci, void *ch);
+    void (*aap_add_ref)(void *hci, void *ch);
+    void (*aap_release)(void *hci, void *ch);
     bool (*aap_send)(void *hci, void *ch, const uint8_t *data, size_t len);
     void (*aap_voice_msg)(void *hci, void *ch, const uint8_t *data, size_t len);
     /* Dequeues the next outbound message from ch->messages (blocks until message, close, or error).

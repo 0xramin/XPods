@@ -55,7 +55,7 @@ FinishedLabel=Setup has finished installing XPods on your PC. You can open it an
 [Tasks]
 Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: startup; Description: "Start XPods when I sign in"; Check: IsFirstInstall
-Name: autoupdate; Description: "Keep XPods up to date automatically"
+Name: autoupdate; Description: "Keep XPods up to date automatically"; Flags: unchecked
 
 [InstallDelete]
 ; Service files the previous update moved aside while the service used them (see MoveServiceFilesAside).
@@ -773,6 +773,51 @@ begin
     Confirm := False;
 end;
 
+function GetFileAttributesW(lpFileName: String): DWORD;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function IsReparsePoint(const Path: String): Boolean;
+var
+  Attr: DWORD;
+begin
+  Attr := GetFileAttributesW(Path);
+  Result := (Attr <> $FFFFFFFF) and ((Attr and $400) <> 0);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Dir: String;
+begin
+  Result := True;
+  if CurPageID = wpSelectDir then begin
+    Dir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+    if IsReparsePoint(Dir) then begin
+      SuppressibleMsgBox('XPods cannot be installed into a symbolic link or junction folder.' + #13#10 +
+        'Choose a normal folder such as Program Files\XPods.', mbError, MB_OK, IDOK);
+      Result := False;
+    end;
+  end;
+end;
+
+procedure HardenInstallDir;
+var
+  Dir, PfDir: String;
+  Code: Integer;
+begin
+  Dir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  PfDir := RemoveBackslashUnlessRoot(ExpandConstant('{autopf}'));
+  if (CompareText(Dir, PfDir) = 0) or (Pos(Uppercase(PfDir) + '\', Uppercase(Dir) + '\') = 1) then
+    Exit;
+  if Length(Dir) <= 3 then
+    Exit;
+  if not Exec(ExpandConstant('{sys}\icacls.exe'),
+    '"' + Dir + '" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"',
+    '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Log('Could not run icacls on ' + Dir)
+  else if Code <> 0 then
+    Log(Format('icacls on %s exited with %d', [Dir, Code]));
+end;
+
 // Before any file is copied: installs usbip-win2 when missing (no .NET or WebView2 required in XPods).
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
@@ -892,6 +937,7 @@ begin
     // The old service still runs from the renamed files: restart it as the new one.
     StopService;
     RunUpdateSteps;
+    HardenInstallDir;
     InstallService;
     if LeavePage <> nil then
       if LeaveTestModeBox.Checked and not TestModeTurnedOff then begin

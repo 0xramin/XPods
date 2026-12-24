@@ -170,7 +170,31 @@ struct wp_engine {
 
     volatile LONG trouble_flag;
     char trouble_reason[64];
+
+    volatile LONG active_helpers;
+    HANDLE helpers_done_ev;
 };
+
+static bool engine_helper_enter(wp_engine_t *e) {
+    if (!e || InterlockedCompareExchange(&e->stopping, 0, 0) != 0) return false;
+    if (InterlockedIncrement(&e->active_helpers) == 1 && e->helpers_done_ev) {
+        ResetEvent(e->helpers_done_ev);
+    }
+    if (InterlockedCompareExchange(&e->stopping, 0, 0) != 0) {
+        if (InterlockedDecrement(&e->active_helpers) == 0 && e->helpers_done_ev) {
+            SetEvent(e->helpers_done_ev);
+        }
+        return false;
+    }
+    return true;
+}
+
+static void engine_helper_leave(wp_engine_t *e) {
+    if (!e) return;
+    if (InterlockedDecrement(&e->active_helpers) == 0 && e->helpers_done_ev) {
+        SetEvent(e->helpers_done_ev);
+    }
+}
 
 static void set_state(wp_engine_t *e, wp_service_state_t st, const char *detail);
 static void detach_mic(wp_engine_t *e);
@@ -319,22 +343,27 @@ static unsigned __stdcall acl_changed_thread(void *arg) {
     uint64_t addr = ac->address;
     free(ac);
 
+    /* Query HCI proxy before taking e->lock so lock order stays p->gate -> e->lock. */
+    bool acl_up = wp_hci_acl_up(e->hci, addr);
     AcquireSRWLockShared(&e->lock);
-    bool detach = e->has_mic_wanted && e->mic_addr == addr && !wp_hci_acl_up(e->hci, addr);
+    bool detach = e->has_mic_wanted && e->mic_addr == addr && !acl_up;
     ReleaseSRWLockShared(&e->lock);
     if (detach) detach_mic(e);
     SetEvent(e->mic_changed_event);
+    engine_helper_leave(e);
     return 0;
 }
 
 static void hci_cb_acl_changed(void *ctx, uint64_t address) {
+    wp_engine_t *e = (wp_engine_t *)ctx;
+    if (!engine_helper_enter(e)) return;
     acl_chg_ctx_t *ac = (acl_chg_ctx_t *)malloc(sizeof(*ac));
-    if (!ac) return;
-    ac->e = (wp_engine_t *)ctx;
+    if (!ac) { engine_helper_leave(e); return; }
+    ac->e = e;
     ac->address = address;
     HANDLE t = (HANDLE)_beginthreadex(NULL, 0, acl_changed_thread, ac, 0, NULL);
     if (t) CloseHandle(t);
-    else free(ac);
+    else { free(ac); engine_helper_leave(e); }
 }
 
 static void hci_cb_voice_changed(void *ctx, const wp_hci_voice_info_t *info) {
@@ -357,6 +386,14 @@ static int pipe_aap_open(void *hci, uint64_t addr, HANDLE cancel, void **out_ch)
 }
 static void pipe_aap_close(void *hci, void *ch) {
     wp_hci_close_aap((wp_hci_proxy_t *)hci, (wp_aap_channel_t *)ch);
+}
+static void pipe_aap_add_ref(void *hci, void *ch) {
+    (void)hci;
+    wp_hci_aap_add_ref((wp_aap_channel_t *)ch);
+}
+static void pipe_aap_release(void *hci, void *ch) {
+    (void)hci;
+    wp_hci_aap_release((wp_aap_channel_t *)ch);
 }
 static bool pipe_aap_send(void *hci, void *ch, const uint8_t *d, size_t l) {
     return wp_hci_send_aap((wp_hci_proxy_t *)hci, (wp_aap_channel_t *)ch, d, l);
@@ -542,11 +579,14 @@ typedef struct reset_ctx {
 
 static unsigned __stdcall reset_port_thread(void *arg) {
     reset_ctx_t *rc = (reset_ctx_t *)arg;
-    Sleep(300);
-    if (!wp_radio_cycle_port(rc->id)) {
-        wp_radio_link_close_socket(rc->link);
+    wp_engine_t *e = rc->e;
+    if (WaitForSingleObject(e->stop_event, 300) == WAIT_TIMEOUT) {
+        if (!wp_radio_cycle_port(rc->id)) {
+            wp_radio_link_close_socket(rc->link);
+        }
     }
     free(rc);
+    engine_helper_leave(e);
     return 0;
 }
 
@@ -572,6 +612,7 @@ static void on_radio_reset(void *ctx) {
 
     wchar_t id[WP_RADIO_ID_CAP];
     if (rl && wp_radio_get_stored_instance(id)) {
+        if (!engine_helper_enter(e)) return;
         reset_ctx_t *rc = (reset_ctx_t *)malloc(sizeof(*rc));
         if (rc) {
             rc->e = e;
@@ -579,7 +620,9 @@ static void on_radio_reset(void *ctx) {
             rc->link = rl;
             HANDLE t = (HANDLE)_beginthreadex(NULL, 0, reset_port_thread, rc, 0, NULL);
             if (t) CloseHandle(t);
-            else free(rc);
+            else { free(rc); engine_helper_leave(e); }
+        } else {
+            engine_helper_leave(e);
         }
     }
 }
@@ -795,6 +838,7 @@ static unsigned __stdcall mic_reattach_thread(void *arg) {
     wp_engine_t *e = (wp_engine_t *)arg;
     detach_mic(e);
     SetEvent(e->mic_changed_event);
+    engine_helper_leave(e);
     return 0;
 }
 
@@ -809,9 +853,10 @@ static void on_mic_capture(void *ctx, wp_mic_device_t *mic, bool capturing) {
                    e->mic_hd != wp_mic_is_hd(mic));
     }
     ReleaseSRWLockShared(&e->lock);
-    if (renamed) {
+    if (renamed && engine_helper_enter(e)) {
         HANDLE t = (HANDLE)_beginthreadex(NULL, 0, mic_reattach_thread, e, 0, NULL);
         if (t) CloseHandle(t);
+        else engine_helper_leave(e);
     }
 }
 
@@ -850,10 +895,12 @@ static unsigned __stdcall mic_thread_proc(void *arg) {
         int port = 0;
         SOCKET client = wp_usbip_attach(e->server, bus, info, e->stop_event, &port);
         if (client != INVALID_SOCKET) {
+            /* Query HCI proxy outside e->lock so lock order stays p->gate -> e->lock. */
+            bool acl_up = wp_hci_acl_up(e->hci, addr);
             bool current = false;
             AcquireSRWLockExclusive(&e->lock);
             current = e->has_mic_wanted && e->mic_addr == addr && e->mic_hd == hd &&
-                      strcmp(e->mic_name, name) == 0 && wp_hci_acl_up(e->hci, addr);
+                      strcmp(e->mic_name, name) == 0 && acl_up;
             if (current) {
                 e->mic_client = client;
                 e->mic_port = port;
@@ -918,6 +965,7 @@ wp_engine_t *wp_engine_create(void) {
     e->retry_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     e->running_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     e->mic_changed_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    e->helpers_done_ev = CreateEventW(NULL, TRUE, TRUE, NULL);
     e->mic_client = INVALID_SOCKET;
     e->state = WP_SVC_STARTING;
 
@@ -961,7 +1009,8 @@ void wp_engine_start(wp_engine_t *e) {
 
     wp_pipe_host_t host = {
         e->hci, e,
-        pipe_aap_open, pipe_aap_close, pipe_aap_send, pipe_aap_voice_msg, pipe_aap_next_msg, pipe_aap_msg_sent,
+        pipe_aap_open, pipe_aap_close, pipe_aap_add_ref, pipe_aap_release,
+        pipe_aap_send, pipe_aap_voice_msg, pipe_aap_next_msg, pipe_aap_msg_sent,
         pipe_mic_capturing, pipe_mic_push, pipe_mic_set_device,
         pipe_get_state, pipe_get_upd, pipe_on_retry, pipe_on_set_auto,
         pipe_on_check, pipe_on_update_now, pipe_on_app_started, pipe_on_set_hd
@@ -997,6 +1046,10 @@ void wp_engine_stop(wp_engine_t *e, bool restore_native) {
     }
     e->supervisor_thread = e->mic_thread = e->unused_thread = NULL;
 
+    if (e->helpers_done_ev) {
+        WaitForSingleObject(e->helpers_done_ev, 5000);
+    }
+
     wp_pipe_servers_stop(e->pipes);
     e->pipes = NULL;
     wp_usbip_server_destroy(e->server);
@@ -1009,6 +1062,7 @@ void wp_engine_stop(wp_engine_t *e, bool restore_native) {
 void wp_engine_destroy(wp_engine_t *e) {
     if (!e) return;
     wp_hci_destroy(e->hci);
+    if (e->helpers_done_ev) CloseHandle(e->helpers_done_ev);
     if (e->stop_event) CloseHandle(e->stop_event);
     if (e->retry_event) CloseHandle(e->retry_event);
     if (e->running_event) CloseHandle(e->running_event);
@@ -1039,10 +1093,11 @@ static unsigned __stdcall resume_watch_thread(void *arg) {
             WP_LOG_INFO("engine", "after wake: adapter lost state, restarting virtual adapter");
             InterlockedExchange(&e->resume_restart, 1);
             wp_radio_link_close_socket(watched);
-            return 0;
+            break;
         }
-        Sleep(250);
+        if (WaitForSingleObject(e->stop_event, 250) != WAIT_TIMEOUT) break;
     }
+    engine_helper_leave(e);
     return 0;
 }
 
@@ -1063,6 +1118,9 @@ void wp_engine_on_resume(wp_engine_t *e) {
         return;
     }
     InterlockedExchange(&e->trouble_flag, 0);
-    HANDLE t = (HANDLE)_beginthreadex(NULL, 0, resume_watch_thread, e, 0, NULL);
-    if (t) CloseHandle(t);
+    if (engine_helper_enter(e)) {
+        HANDLE t = (HANDLE)_beginthreadex(NULL, 0, resume_watch_thread, e, 0, NULL);
+        if (t) CloseHandle(t);
+        else engine_helper_leave(e);
+    }
 }

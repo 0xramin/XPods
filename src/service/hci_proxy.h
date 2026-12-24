@@ -48,6 +48,7 @@ int64_t wp_hci_unanswered_ms(wp_hci_proxy_t *p);
 bool wp_hci_own_command_pending(wp_hci_proxy_t *p);
 void wp_hci_own_command_sent(wp_hci_proxy_t *p, uint16_t opcode);
 void wp_hci_own_command_failed(wp_hci_proxy_t *p, uint16_t opcode);
+bool wp_hci_opcode_carries_key(uint16_t op);
 
 void wp_hci_rewrite_command(wp_hci_proxy_t *p, uint8_t *cmd, size_t len);
 bool wp_hci_on_command(wp_hci_proxy_t *p, const uint8_t *cmd, size_t len);
@@ -68,6 +69,8 @@ bool wp_hci_link_exists(wp_hci_proxy_t *p, int handle);
 /* AAP channel pipe API. */
 int wp_hci_open_aap(wp_hci_proxy_t *p, uint64_t address, HANDLE cancel_event, wp_aap_channel_t **out_ch);
 void wp_hci_close_aap(wp_hci_proxy_t *p, wp_aap_channel_t *ch);
+void wp_hci_aap_add_ref(wp_aap_channel_t *ch);
+void wp_hci_aap_release(wp_aap_channel_t *ch);
 bool wp_hci_send_aap(wp_hci_proxy_t *p, wp_aap_channel_t *ch, const uint8_t *data, size_t len);
 uint8_t *wp_hci_aap_next_msg(wp_hci_proxy_t *p, wp_aap_channel_t *ch, size_t *out_len);
 void wp_hci_aap_msg_sent(wp_hci_proxy_t *p, wp_aap_channel_t *ch, uint8_t *msg, size_t len);
