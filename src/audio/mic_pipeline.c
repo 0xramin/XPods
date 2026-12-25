@@ -1168,6 +1168,12 @@ static void apply_voice_link(wp_mic_pipeline_t *mp, const wp_voice_link_t *link)
 static void process_voice_data(wp_mic_pipeline_t *mp, const uint8_t *data, size_t len, uint64_t now) {
     if (!mp->voice) return;
     if (InterlockedCompareExchange(&mp->flush, 0, 0)) reset_stream(mp);
+    /* Re-anchor voice clock forward after backlog drops so jitter buffer never stays trapped late. */
+    int64_t wall_pos = (int64_t)now * (WP_VOICE_OUTPUT_RATE / 1000);
+    if (mp->position < 0 ||
+        (wall_pos > mp->position && (wall_pos - mp->position) > (WP_VOICE_OUTPUT_RATE / 8))) {
+        mp->position = wall_pos;
+    }
     wp_voice_decoder_push(mp->voice, data, len);
     bool audio = false;
     int n;

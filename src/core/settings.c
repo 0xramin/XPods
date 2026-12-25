@@ -20,7 +20,7 @@ static const char *const g_enhancements[] = { "appleInspired", "clearAuto", "cle
 const char *wp_mic_catalog_default_model(wp_mic_mode_t mode) {
     switch (mode) {
         case WP_MIC_MODE_STANDARD:        return "gtcrn-vd";
-        case WP_MIC_MODE_VOICE_ISOLATION: return "dpdfnet8";
+        case WP_MIC_MODE_VOICE_ISOLATION: return "dfn3-residual";
         default:                          return "webrtc-ns";
     }
 }

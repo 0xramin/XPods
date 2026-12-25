@@ -38,6 +38,7 @@ typedef struct wp_conn_mgr wp_conn_mgr_t;
 
 wp_conn_mgr_t *wp_conn_mgr_create(wp_settings_t *settings);
 void wp_conn_mgr_start(wp_conn_mgr_t *cm);
+void wp_conn_mgr_cancel_waits(wp_conn_mgr_t *cm);
 void wp_conn_mgr_destroy(wp_conn_mgr_t *cm);
 
 bool wp_conn_mgr_add_listener(wp_conn_mgr_t *cm, const wp_conn_listener_t *listener);

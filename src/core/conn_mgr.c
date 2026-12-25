@@ -90,6 +90,7 @@ struct wp_conn_mgr {
     uint64_t link_down_addr;
     HANDLE disc_done_ev;
     uint64_t disc_addr;
+    HANDLE stop_ev;
 };
 
 static size_t copy_listeners(wp_conn_mgr_t *cm, wp_conn_listener_t out[MAX_LISTENERS]) {
@@ -753,6 +754,7 @@ wp_conn_mgr_t *wp_conn_mgr_create(wp_settings_t *settings) {
     InitializeConditionVariable(&cm->q_cv);
     cm->link_down_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     cm->disc_done_ev = CreateEventW(NULL, TRUE, TRUE, NULL);
+    cm->stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
 
     wp_bt_link_callbacks_t cbs;
     cbs.on_link_changed = on_bt_link_changed;
@@ -773,8 +775,13 @@ void wp_conn_mgr_start(wp_conn_mgr_t *cm) {
     enqueue_job(cm, CM_JOB_LINK, 0, WP_SESSION_END_CLOSED, WP_SESSION_INITIALIZING, 0);
 }
 
+void wp_conn_mgr_cancel_waits(wp_conn_mgr_t *cm) {
+    if (cm && cm->stop_ev) SetEvent(cm->stop_ev);
+}
+
 void wp_conn_mgr_destroy(wp_conn_mgr_t *cm) {
     if (!cm) return;
+    if (cm->stop_ev) SetEvent(cm->stop_ev);
     wp_bt_link_destroy(cm->link);
     cm->link = NULL;
 
@@ -802,6 +809,7 @@ void wp_conn_mgr_destroy(wp_conn_mgr_t *cm) {
     free(cm->idles);
     CloseHandle(cm->link_down_ev);
     CloseHandle(cm->disc_done_ev);
+    if (cm->stop_ev) CloseHandle(cm->stop_ev);
     DeleteCriticalSection(&cm->q_lock);
     DeleteCriticalSection(&cm->listener_lock);
     DeleteCriticalSection(&cm->idle_lock);
@@ -989,11 +997,23 @@ bool wp_conn_mgr_disconnect(wp_conn_mgr_t *cm) {
     finish_detach(cm, detached, detached_addr);
 
     bool accepted = false;
+    bool cancelled = false;
     for (int attempt = 1; attempt <= 2 && wp_bt_link_is_up(cm->link, addr) && get_idle(cm, addr) == WP_IDLE_USER_DISCONNECTED; attempt++) {
+        if (cm->stop_ev && WaitForSingleObject(cm->stop_ev, 0) == WAIT_OBJECT_0) {
+            cancelled = true;
+            break;
+        }
         int32_t hr = wpn_bt_disconnect_audio(addr);
         if (hr < 0) continue;
         accepted = true;
-        if (WaitForSingleObject(cm->link_down_ev, DISCONNECT_TIMEOUT_MS) == WAIT_OBJECT_0) break;
+        HANDLE waits[2] = { cm->link_down_ev, cm->stop_ev };
+        DWORD cnt = cm->stop_ev ? 2u : 1u;
+        DWORD wr = WaitForMultipleObjects(cnt, waits, FALSE, DISCONNECT_TIMEOUT_MS);
+        if (wr == WAIT_OBJECT_0) break;
+        if (wr == WAIT_OBJECT_0 + 1) {
+            cancelled = true;
+            break;
+        }
     }
 
     EnterCriticalSection(&cm->idle_lock);
@@ -1001,7 +1021,7 @@ bool wp_conn_mgr_disconnect(wp_conn_mgr_t *cm) {
     SetEvent(cm->disc_done_ev);
     LeaveCriticalSection(&cm->idle_lock);
 
-    if (accepted || !wp_bt_link_is_up(cm->link, addr)) return true;
+    if (cancelled || accepted || !wp_bt_link_is_up(cm->link, addr)) return true;
 
     EnterCriticalSection(&cm->gate);
     if (get_idle(cm, addr) == WP_IDLE_USER_DISCONNECTED) {

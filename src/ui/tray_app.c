@@ -18,6 +18,7 @@
 #include "audio/keep_alive.h"
 #include "audio/mixer.h"
 #include "nearby/nearby_service.h"
+#include <process.h>
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +46,20 @@
 
 static const wchar_t *WP_SUPPORT_URL = L"https://github.com/0xramin/XPods";
 
+typedef enum wp_ui_async_kind {
+    WP_ASYNC_CONNECT = 0,
+    WP_ASYNC_DISCONNECT = 1,
+    WP_ASYNC_SET_HOST = 2
+} wp_ui_async_kind_t;
+
+typedef struct wp_ui_async_item {
+    wp_ui_async_kind_t kind;
+    uint64_t addr;
+    wp_host_settings_t hs;
+    bool silent_toast;
+    struct wp_ui_async_item *next;
+} wp_ui_async_item_t;
+
 struct wp_tray_app {
     HINSTANCE hinst;
     bool start_hidden;
@@ -52,6 +67,14 @@ struct wp_tray_app {
 
     CRITICAL_SECTION lock;
     LONG dirty;
+
+    /* Background queue for blocking BT/driver actions (never block UI thread). */
+    CRITICAL_SECTION action_lock;
+    CONDITION_VARIABLE action_cv;
+    wp_ui_async_item_t *action_head;
+    wp_ui_async_item_t *action_tail;
+    bool action_stop;
+    HANDLE action_thread;
 
     /* Pending cross-thread toast notification. */
     wp_ui_toast_id_t pending_toast;
@@ -160,6 +183,69 @@ static void post_toast(wp_tray_app_t *app, wp_ui_toast_id_t id, const char *code
     else app->pending_toast_code[0] = '\0';
     LeaveCriticalSection(&app->lock);
     wake_dirty(app, WP_DIRTY_STATE);
+}
+
+static void enqueue_ui_action(wp_tray_app_t *app, wp_ui_async_kind_t kind, uint64_t addr,
+                              const wp_host_settings_t *hs, bool silent_toast) {
+    if (!app) return;
+    EnterCriticalSection(&app->action_lock);
+    if (app->action_stop) {
+        LeaveCriticalSection(&app->action_lock);
+        return;
+    }
+    /* Deduplicate repeated Connect/Disconnect clicks already queued. */
+    if ((kind == WP_ASYNC_CONNECT || kind == WP_ASYNC_DISCONNECT) &&
+        app->action_tail && app->action_tail->kind == kind && app->action_tail->addr == addr) {
+        LeaveCriticalSection(&app->action_lock);
+        return;
+    }
+    wp_ui_async_item_t *item = (wp_ui_async_item_t *)calloc(1, sizeof(*item));
+    if (item) {
+        item->kind = kind;
+        item->addr = addr;
+        if (hs) item->hs = *hs;
+        item->silent_toast = silent_toast;
+        if (app->action_tail) app->action_tail->next = item;
+        else app->action_head = item;
+        app->action_tail = item;
+        WakeConditionVariable(&app->action_cv);
+    }
+    LeaveCriticalSection(&app->action_lock);
+}
+
+static unsigned __stdcall ui_action_thread(void *param) {
+    wp_tray_app_t *app = (wp_tray_app_t *)param;
+    for (;;) {
+        EnterCriticalSection(&app->action_lock);
+        while (!app->action_head && !app->action_stop) {
+            SleepConditionVariableCS(&app->action_cv, &app->action_lock, INFINITE);
+        }
+        if (app->action_stop) {
+            LeaveCriticalSection(&app->action_lock);
+            break;
+        }
+        wp_ui_async_item_t *item = app->action_head;
+        app->action_head = item->next;
+        if (!app->action_head) app->action_tail = NULL;
+        LeaveCriticalSection(&app->action_lock);
+
+        if (item->kind == WP_ASYNC_CONNECT) {
+            if (!wp_conn_mgr_connect(app->conn, item->addr) && !item->silent_toast) {
+                post_toast(app, WP_TOAST_CONNECT_FAILED, NULL);
+            }
+            wake_dirty(app, WP_DIRTY_DEVICES | WP_DIRTY_STATE | WP_DIRTY_TRAY);
+        } else if (item->kind == WP_ASYNC_DISCONNECT) {
+            if (!wp_conn_mgr_disconnect(app->conn) && !item->silent_toast) {
+                post_toast(app, WP_TOAST_DISCONNECT_FAILED, NULL);
+            }
+            wake_dirty(app, WP_DIRTY_DEVICES | WP_DIRTY_STATE | WP_DIRTY_TRAY);
+        } else if (item->kind == WP_ASYNC_SET_HOST) {
+            wp_conn_mgr_set_host_settings(app->conn, item->addr, &item->hs);
+            wake_dirty(app, WP_DIRTY_DEVICES | WP_DIRTY_STATE);
+        }
+        free(item);
+    }
+    return 0;
 }
 
 static bool is_persistent_toast(wp_ui_toast_id_t id) {
@@ -1080,11 +1166,11 @@ static void run_hotkey(wp_tray_app_t *app, int hk_id) {
             bool conn = d->attached;
             bool want_on = is_toggle ? !conn : (strcmp(act, "connection.on") == 0);
             if (want_on) {
-                wp_conn_mgr_connect(app->conn, d->address);
+                enqueue_ui_action(app, WP_ASYNC_CONNECT, d->address, NULL, true);
                 play_cue(app, WP_CUE_ON);
                 show_osd(app, WP_ICO_BLUETOOTH, WP_OSD_PENDING, true, d->name, "Connecting...");
             } else {
-                wp_conn_mgr_disconnect(app->conn);
+                enqueue_ui_action(app, WP_ASYNC_DISCONNECT, d->address, NULL, true);
                 play_cue(app, WP_CUE_OFF);
                 show_osd(app, WP_ICO_BLUETOOTH, WP_OSD_MODE, false, d->name, "Not connected");
             }
@@ -1113,23 +1199,22 @@ static void run_hotkey(wp_tray_app_t *app, int hk_id) {
             if (strcmp(g->setting, "lowLatency") == 0) {
                 bool on = is_toggle ? !hs.low_latency : (strcmp(act, "lowLatency.on") == 0);
                 hs.low_latency = on;
-                wp_conn_mgr_set_host_settings(app->conn, d->address, &hs);
+                enqueue_ui_action(app, WP_ASYNC_SET_HOST, d->address, &hs, true);
                 play_cue(app, on ? WP_CUE_ON : WP_CUE_OFF);
                 show_osd(app, WP_ICO_LATENCY, on ? WP_OSD_ON : WP_OSD_MODE, false, "Low audio latency", on ? "On" : "Off");
             } else if (strcmp(g->setting, "lowLatencyMic") == 0) {
                 bool on = is_toggle ? !hs.low_latency_mic : (strcmp(act, "lowLatencyMic.on") == 0);
                 hs.low_latency_mic = on;
-                wp_conn_mgr_set_host_settings(app->conn, d->address, &hs);
+                enqueue_ui_action(app, WP_ASYNC_SET_HOST, d->address, &hs, true);
                 play_cue(app, on ? WP_CUE_ON : WP_CUE_OFF);
                 show_osd(app, WP_ICO_LATENCY, on ? WP_OSD_ON : WP_OSD_MODE, false, "Low mic latency", on ? "On" : "Off");
             } else {
                 bool on = is_toggle ? hs.disable_hands_free : (strcmp(act, "handsFree.on") == 0);
                 hs.disable_hands_free = !on;
-                wp_conn_mgr_set_host_settings(app->conn, d->address, &hs);
+                enqueue_ui_action(app, WP_ASYNC_SET_HOST, d->address, &hs, true);
                 play_cue(app, on ? WP_CUE_ON : WP_CUE_OFF);
                 show_osd(app, WP_ICO_HANDS_FREE, on ? WP_OSD_ON : WP_OSD_MODE, false, "Hands-Free mode", on ? "On" : "Off");
             }
-            wake_dirty(app, WP_DIRTY_DEVICES | WP_DIRTY_STATE);
             continue;
         }
         if (strcmp(g->setting, "mic") == 0) {
@@ -1403,14 +1488,12 @@ static void act_select_dev(void *ctx, uint64_t addr) {
 
 static void act_connect_dev(void *ctx, uint64_t addr) {
     wp_tray_app_t *app = (wp_tray_app_t *)ctx;
-    if (!wp_conn_mgr_connect(app->conn, addr)) set_toast(app, WP_TOAST_CONNECT_FAILED, NULL);
-    wake_dirty(app, WP_DIRTY_DEVICES | WP_DIRTY_STATE | WP_DIRTY_TRAY);
+    enqueue_ui_action(app, WP_ASYNC_CONNECT, addr, NULL, false);
 }
 
 static void act_disconnect_dev(void *ctx) {
     wp_tray_app_t *app = (wp_tray_app_t *)ctx;
-    if (!wp_conn_mgr_disconnect(app->conn)) set_toast(app, WP_TOAST_DISCONNECT_FAILED, NULL);
-    wake_dirty(app, WP_DIRTY_DEVICES | WP_DIRTY_STATE | WP_DIRTY_TRAY);
+    enqueue_ui_action(app, WP_ASYNC_DISCONNECT, 0, NULL, false);
 }
 
 static void act_set_lm(void *ctx, wp_listening_mode_t m) {
@@ -1495,8 +1578,7 @@ static void act_set_hf_dis(void *ctx, bool disabled) {
     if (!d) return;
     wp_host_settings_t hs = wp_settings_get_host(app->settings, d->address);
     hs.disable_hands_free = disabled;
-    wp_conn_mgr_set_host_settings(app->conn, d->address, &hs);
-    wake_dirty(app, WP_DIRTY_DEVICES | WP_DIRTY_STATE);
+    enqueue_ui_action(app, WP_ASYNC_SET_HOST, d->address, &hs, false);
 }
 static void act_set_hd_voice(void *ctx, bool on) {
     wp_tray_app_t *app = (wp_tray_app_t *)ctx;
@@ -1504,8 +1586,7 @@ static void act_set_hd_voice(void *ctx, bool on) {
     if (!d) return;
     wp_host_settings_t hs = wp_settings_get_host(app->settings, d->address);
     hs.hd_voice = on;
-    wp_conn_mgr_set_host_settings(app->conn, d->address, &hs);
-    wake_dirty(app, WP_DIRTY_DEVICES | WP_DIRTY_STATE);
+    enqueue_ui_action(app, WP_ASYNC_SET_HOST, d->address, &hs, false);
 }
 static void act_set_ll(void *ctx, bool on) {
     wp_tray_app_t *app = (wp_tray_app_t *)ctx;
@@ -1513,8 +1594,7 @@ static void act_set_ll(void *ctx, bool on) {
     if (!d) return;
     wp_host_settings_t hs = wp_settings_get_host(app->settings, d->address);
     hs.low_latency = on;
-    wp_conn_mgr_set_host_settings(app->conn, d->address, &hs);
-    wake_dirty(app, WP_DIRTY_DEVICES | WP_DIRTY_STATE);
+    enqueue_ui_action(app, WP_ASYNC_SET_HOST, d->address, &hs, false);
 }
 static void act_set_ll_mic(void *ctx, bool on) {
     wp_tray_app_t *app = (wp_tray_app_t *)ctx;
@@ -1522,8 +1602,7 @@ static void act_set_ll_mic(void *ctx, bool on) {
     if (!d) return;
     wp_host_settings_t hs = wp_settings_get_host(app->settings, d->address);
     hs.low_latency_mic = on;
-    wp_conn_mgr_set_host_settings(app->conn, d->address, &hs);
-    wake_dirty(app, WP_DIRTY_DEVICES | WP_DIRTY_STATE);
+    enqueue_ui_action(app, WP_ASYNC_SET_HOST, d->address, &hs, false);
 }
 static void act_set_mic_mode(void *ctx, wp_mic_mode_t mode) {
     wp_tray_app_t *app = (wp_tray_app_t *)ctx;
@@ -1853,6 +1932,11 @@ wp_tray_app_t *wp_tray_app_create(HINSTANCE hinst, bool start_hidden) {
     wp_conn_mgr_start(app->conn);
     wp_nearby_start(app->nearby);
 
+    InitializeCriticalSection(&app->action_lock);
+    InitializeConditionVariable(&app->action_cv);
+    uintptr_t ath = _beginthreadex(NULL, 0, ui_action_thread, app, 0, NULL);
+    if (ath != 0) app->action_thread = (HANDLE)ath;
+
     apply_hotkeys_from_settings(app);
     refresh_models(app, WP_DIRTY_DEVICES | WP_DIRTY_STATE | WP_DIRTY_MIC |
                         WP_DIRTY_MIXER | WP_DIRTY_SVC | WP_DIRTY_UPDATE |
@@ -1939,6 +2023,42 @@ void wp_tray_app_destroy(wp_tray_app_t *app) {
     hide_main(app);
     wp_cui_vblank_shutdown();
     if (app->hotkeys) wp_hotkeys_destroy(app->hotkeys);
+
+    bool action_stopped = true;
+    EnterCriticalSection(&app->action_lock);
+    app->action_stop = true;
+    WakeAllConditionVariable(&app->action_cv);
+    LeaveCriticalSection(&app->action_lock);
+    if (app->conn) wp_conn_mgr_cancel_waits(app->conn);
+    if (app->action_thread) {
+        DWORD wr = WaitForSingleObject(app->action_thread, 4000);
+        if (wr == WAIT_OBJECT_0) {
+            CloseHandle(app->action_thread);
+            app->action_thread = NULL;
+        } else {
+            action_stopped = false;
+            WP_LOG_WARN("ui", "async action thread still blocked in driver on exit; skipping conn teardown");
+        }
+    }
+
+    if (app->host) {
+        wp_host_tray_remove(app->host);
+        wp_host_window_destroy(app->host);
+        app->host = NULL;
+    }
+    if (app->tray_hicon) {
+        DestroyIcon(app->tray_hicon);
+        app->tray_hicon = NULL;
+    }
+    if (!action_stopped) {
+        return;
+    }
+
+    wp_ui_async_item_t *it = app->action_head;
+    while (it) { wp_ui_async_item_t *n = it->next; free(it); it = n; }
+    app->action_head = app->action_tail = NULL;
+    DeleteCriticalSection(&app->action_lock);
+
     if (app->nearby) wp_nearby_destroy(app->nearby);
     if (app->out_watch) wp_output_watcher_destroy(app->out_watch);
     if (app->mixer) wp_mixer_destroy(app->mixer);
@@ -1949,11 +2069,6 @@ void wp_tray_app_destroy(wp_tray_app_t *app) {
     if (app->conn) wp_conn_mgr_destroy(app->conn);
     if (app->svc_status) wp_svc_status_destroy(app->svc_status);
     if (app->settings) wp_settings_destroy(app->settings);
-    if (app->host) {
-        wp_host_tray_remove(app->host);
-        wp_host_window_destroy(app->host);
-    }
-    if (app->tray_hicon) DestroyIcon(app->tray_hicon);
     DeleteCriticalSection(&app->lock);
     free(app);
 }
