@@ -770,15 +770,30 @@ static void refresh_models(wp_tray_app_t *app, LONG flags) {
             }
             free(offs);
             app->model.offer_count = out_n;
-            if (out_n == 1 && (app->model.offers[0].state == WP_OFFER_CONNECTED ||
-                               app->model.offers[0].state == WP_OFFER_BATTERY)) {
+            UINT hide_ms = 0;
+            uint64_t card_addr = 0;
+            wp_offer_state_t card_state = WP_OFFER_OFFER;
+            if (out_n == 1) {
+                card_addr = app->model.offers[0].address;
+                card_state = app->model.offers[0].state;
+                switch (card_state) {
+                case WP_OFFER_CONNECTED:  hide_ms = 5000;  break;
+                case WP_OFFER_BATTERY:    hide_ms = 6000;  break;
+                case WP_OFFER_OFFER:      hide_ms = 15000; break;
+                case WP_OFFER_FAILED:     hide_ms = 10000; break;
+                case WP_OFFER_CONNECTING: hide_ms = 0;     break;
+                }
+            } else if (out_n > 1) {
+                hide_ms = 15000;
+            }
+            if (hide_ms > 0) {
                 if (!app->popup_timer_armed ||
-                    app->popup_card_addr != app->model.offers[0].address ||
-                    app->popup_card_state != app->model.offers[0].state) {
-                    app->popup_card_addr = app->model.offers[0].address;
-                    app->popup_card_state = app->model.offers[0].state;
+                    app->popup_card_addr != card_addr ||
+                    app->popup_card_state != card_state) {
+                    app->popup_card_addr = card_addr;
+                    app->popup_card_state = card_state;
                     app->popup_timer_armed = true;
-                    SetTimer(wp_host_window_hwnd(app->host), WP_TIMER_POPUP_HIDE, 12000, NULL);
+                    SetTimer(wp_host_window_hwnd(app->host), WP_TIMER_POPUP_HIDE, hide_ms, NULL);
                 }
             } else if (app->popup_timer_armed) {
                 KillTimer(wp_host_window_hwnd(app->host), WP_TIMER_POPUP_HIDE);
@@ -1066,6 +1081,7 @@ static void show_popup(wp_tray_app_t *app) {
 
 static void hide_popup(wp_tray_app_t *app) {
     if (app->popup_win) {
+        WP_LOG_INFO("ui", "hide_popup");
         if (app->quitting) wp_cui_window_destroy(app->popup_win);
         else wp_cui_window_close_animated(app->popup_win);
         app->popup_win = NULL;

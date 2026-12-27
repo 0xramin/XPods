@@ -177,9 +177,7 @@ static bool update_pair_locked(wp_nearby_service_t *ns, nearby_pair_t *p, const 
     if (bud_in_case) p->case_open = p->lid_open;
 
     if (p->has_offer) {
-        bool connected = (p->offer.state == WP_OFFER_CONNECTED || p->offer.state == WP_OFFER_BATTERY);
-        if (!p->offer.model.single_battery && !p->lid_open && p->offer.state != WP_OFFER_CONNECTING
-            && (bud_in_case || !connected)) {
+        if (!p->offer.model.single_battery && !p->lid_open && p->offer.state != WP_OFFER_CONNECTING) {
             WP_LOG_INFO("nearby", "offer %s removed: lid closed (was %d)", mac, (int)p->offer.state);
             p->has_offer = false;
             return true;

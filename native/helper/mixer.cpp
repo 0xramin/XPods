@@ -8,6 +8,7 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <audiopolicy.h>
+#include <endpointvolume.h>
 #include <avrt.h>
 #include <ks.h>
 #include <ksmedia.h>
@@ -1422,6 +1423,43 @@ DWORD WINAPI engine_main(void* previous)
 
 constexpr uint32_t kLoopbackRate = 48000;
 
+class LoopbackVolumeCallback final : public IAudioEndpointVolumeCallback {
+public:
+    explicit LoopbackVolumeCallback(std::atomic<bool>& dirty) : m_dirty(dirty) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override
+    {
+        if (!out) {
+            return E_POINTER;
+        }
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioEndpointVolumeCallback)) {
+            *out = static_cast<IAudioEndpointVolumeCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++m_refs; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        ULONG const n = --m_refs;
+        if (n == 0) {
+            delete this;
+        }
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA) override
+    {
+        m_dirty.store(true, std::memory_order_release);
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> m_refs{ 1 };
+    std::atomic<bool>& m_dirty;
+};
+
 // One loopback stream: its packets averaged to mono and, when Windows cannot convert the rate, resampled here
 // (linear). Used by one thread at a time.
 class Loopback {
@@ -1431,6 +1469,11 @@ public:
     Loopback& operator=(Loopback const&) = delete;
     ~Loopback()
     {
+        if (m_endpointVol && m_volCallback) {
+            m_endpointVol->UnregisterControlChangeNotify(m_volCallback.get());
+        }
+        m_volCallback = nullptr;
+        m_endpointVol = nullptr;
         if (m_client) {
             m_client->Stop();
         }
@@ -1491,6 +1534,24 @@ public:
         winrt::check_hresult(m_client->GetService(__uuidof(IAudioCaptureClient), m_capture.put_void()));
         m_step = static_cast<double>(m_format.rate) / kLoopbackRate;
         m_period = static_cast<uint32_t>(uint64_t{ period } * kLoopbackRate / m_format.rate);
+        winrt::com_ptr<IAudioEndpointVolume> epVol;
+        if (SUCCEEDED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, epVol.put_void())) && epVol) {
+            DWORD hw = 0;
+            if (SUCCEEDED(epVol->QueryHardwareSupport(&hw))) {
+                m_hwVolume = (hw & ENDPOINT_HARDWARE_SUPPORT_VOLUME) != 0;
+                m_hwMute = (hw & ENDPOINT_HARDWARE_SUPPORT_MUTE) != 0;
+            }
+            if (m_hwVolume || m_hwMute) {
+                m_endpointVol = std::move(epVol);
+                m_volCallback.attach(new LoopbackVolumeCallback(m_volDirty));
+                if (FAILED(m_endpointVol->RegisterControlChangeNotify(m_volCallback.get()))) {
+                    m_volCallback = nullptr;
+                }
+                m_volDirty.store(true, std::memory_order_release);
+                refresh_volume();
+                m_gain = m_targetGain;
+            }
+        }
         winrt::check_hresult(m_client->Start());
     }
 
@@ -1529,8 +1590,41 @@ public:
     }
 
 private:
+    void refresh_volume()
+    {
+        if (!m_endpointVol) {
+            m_targetGain = 1.0f;
+            return;
+        }
+        if (m_volCallback && !m_volDirty.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
+        if (m_hwMute) {
+            BOOL muted = FALSE;
+            if (SUCCEEDED(m_endpointVol->GetMute(&muted)) && muted) {
+                m_targetGain = 0.0f;
+                return;
+            }
+        }
+        if (m_hwVolume) {
+            float scalar = 1.0f;
+            if (SUCCEEDED(m_endpointVol->GetMasterVolumeLevelScalar(&scalar)) && scalar <= 0.0f) {
+                m_targetGain = 0.0f;
+                return;
+            }
+            float db = 0.0f;
+            if (SUCCEEDED(m_endpointVol->GetMasterVolumeLevel(&db))) {
+                float const linear = std::pow(10.0f, db / 20.0f);
+                m_targetGain = std::clamp(linear, 0.0f, 1.0f);
+                return;
+            }
+        }
+        m_targetGain = 1.0f;
+    }
+
     HRESULT drain()
     {
+        refresh_volume();
         while (true) {
             UINT32 packet = 0;
             HRESULT hr = m_capture->GetNextPacketSize(&packet);
@@ -1556,13 +1650,20 @@ private:
     {
         uint32_t const channels = m_format.channels;
         float const scale = 1.0f / static_cast<float>(channels);
+        float const rampStep = (m_format.rate > 0) ? (1.0f / static_cast<float>(m_format.rate * kRampSeconds)) : 1.0f;
         for (uint32_t f = 0; f < frames; ++f) {
+            if (m_gain < m_targetGain) {
+                m_gain = std::min(m_targetGain, m_gain + rampStep);
+            } else if (m_gain > m_targetGain) {
+                m_gain = std::max(m_targetGain, m_gain - rampStep);
+            }
             float sample = 0;
             if (!silent) {
                 for (uint32_t c = 0; c < channels; ++c) {
                     sample += read_sample(data, size_t{ f } * channels + c, m_format);
                 }
                 sample *= scale;
+                sample *= m_gain;
             }
             if (m_format.rate == kLoopbackRate) {
                 m_pending.push_back(sample);
@@ -1579,6 +1680,13 @@ private:
 
     winrt::com_ptr<IAudioClient> m_client;
     winrt::com_ptr<IAudioCaptureClient> m_capture;
+    winrt::com_ptr<IAudioEndpointVolume> m_endpointVol;
+    winrt::com_ptr<LoopbackVolumeCallback> m_volCallback;
+    std::atomic<bool> m_volDirty{ false };
+    bool m_hwVolume = false;
+    bool m_hwMute = false;
+    float m_gain = 1.0f;
+    float m_targetGain = 1.0f;
     winrt::handle m_event;
     Format m_format;
     uint32_t m_period = 0;

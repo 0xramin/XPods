@@ -102,15 +102,21 @@ bool wp_engine_restore_native(void) {
     if (!has_stored) return restored;
     if (!wp_radio_is_present(stored)) return give_back_unplugged(stored) && restored;
 
-    if (wp_engine_get_uninstalling()) {
-        int forgotten = 0;
-        wp_str_list_t others;
-        wp_radio_other_instances(stored, &others);
-        for (size_t i = 0; i < others.count; i++) {
-            for (int w = 0; w < 50 && wp_radio_is_present(others.items[i]); w++) Sleep(100);
+    wp_str_list_t others;
+    wp_radio_other_instances(stored, &others);
+    bool uninstalling = wp_engine_get_uninstalling();
+    int forgotten = 0;
+    for (size_t i = 0; i < others.count; i++) {
+        for (int w = 0; w < 50 && wp_radio_is_present(others.items[i]); w++) Sleep(100);
+        if (wp_radio_is_present(others.items[i])) {
+            WP_LOG_WARN("radio", "virtual adapter still present before native restore");
+        }
+        if (uninstalling) {
             forgotten += wp_radio_forget_hidden_subtree(others.items[i], false, true);
         }
-        wp_str_list_free(&others);
+    }
+    wp_str_list_free(&others);
+    if (uninstalling) {
         wp_mic_forget_all_devnodes();
         WP_LOG_INFO("radio", "forgot %d hidden audio nodes of virtual adapter", forgotten);
     }
@@ -149,6 +155,7 @@ struct wp_engine {
     HANDLE mic_thread;
     HANDLE unused_thread;
     volatile LONG stopping;
+    volatile LONG shutting_down;
     volatile LONG suspended;
     volatile LONG resume_restart;
     volatile LONG virtual_failed;
@@ -156,6 +163,8 @@ struct wp_engine {
     bool relaunched;
 
     wp_radio_link_t *link;
+    int radio_port;
+    char radio_bus[32];
     wp_mic_device_t *mic;
     SOCKET mic_client;
     int mic_port;
@@ -290,6 +299,23 @@ static void detach_mic(wp_engine_t *e) {
     ReleaseSRWLockExclusive(&e->lock);
     if (port != 0) wp_usbip_detach(port);
     if (c != INVALID_SOCKET) { shutdown(c, SD_BOTH); closesocket(c); }
+}
+
+static void detach_radio(wp_engine_t *e) {
+    int port = 0;
+    char bus[32] = {0};
+    wp_usbip_server_t *srv = NULL;
+    AcquireSRWLockExclusive(&e->lock);
+    port = e->radio_port;
+    e->radio_port = 0;
+    strncpy_s(bus, sizeof(bus), e->radio_bus, _TRUNCATE);
+    e->radio_bus[0] = '\0';
+    srv = e->server;
+    ReleaseSRWLockExclusive(&e->lock);
+    if (port != 0) {
+        wp_usbip_detach(port);
+        if (srv && bus[0]) wp_usbip_stop_reconnect(srv, bus);
+    }
 }
 
 /* ---- HciProxy callbacks ---- */
@@ -726,6 +752,8 @@ static const char *run_session(wp_engine_t *e, const wchar_t *id, bool *out_fail
             } else {
                 AcquireSRWLockExclusive(&e->lock);
                 e->link = rl;
+                e->radio_port = port;
+                strncpy_s(e->radio_bus, sizeof(e->radio_bus), bus, _TRUNCATE);
                 ReleaseSRWLockExclusive(&e->lock);
                 set_state(e, WP_SVC_RUNNING, "");
                 wp_radio_link_run(rl);
@@ -752,9 +780,13 @@ static const char *run_session(wp_engine_t *e, const wchar_t *id, bool *out_fail
 
     ResetEvent(e->running_event);
     detach_mic(e);
-    if (!InterlockedCompareExchange(&e->stopping, 0, 0) && port != 0) {
-        wp_usbip_detach(port);
-        if (e->server && bus[0]) wp_usbip_stop_reconnect(e->server, bus);
+    if (!InterlockedCompareExchange(&e->shutting_down, 0, 0)) {
+        if (rl) {
+            detach_radio(e);
+        } else if (port != 0) {
+            wp_usbip_detach(port);
+            if (e->server && bus[0]) wp_usbip_stop_reconnect(e->server, bus);
+        }
     }
 
     uint64_t elapsed = wp_now_ms() - started;
@@ -1024,8 +1056,9 @@ void wp_engine_start(wp_engine_t *e) {
     start_running(e);
 }
 
-void wp_engine_stop(wp_engine_t *e, bool restore_native) {
+void wp_engine_stop(wp_engine_t *e, bool restore_native, bool os_shutdown) {
     if (!e) return;
+    if (os_shutdown) InterlockedExchange(&e->shutting_down, 1);
     InterlockedExchange(&e->stopping, 1);
     SetEvent(e->stop_event);
     SetEvent(e->mic_changed_event);
@@ -1033,6 +1066,7 @@ void wp_engine_stop(wp_engine_t *e, bool restore_native) {
     e->removed_watch = NULL;
 
     detach_mic(e);
+    if (!os_shutdown) detach_radio(e);
     AcquireSRWLockShared(&e->lock);
     if (e->link) wp_radio_link_close_socket(e->link);
     ReleaseSRWLockShared(&e->lock);
@@ -1040,7 +1074,7 @@ void wp_engine_stop(wp_engine_t *e, bool restore_native) {
     HANDLE threads[3] = { e->supervisor_thread, e->mic_thread, e->unused_thread };
     for (int i = 0; i < 3; i++) {
         if (threads[i]) {
-            WaitForSingleObject(threads[i], 5000);
+            WaitForSingleObject(threads[i], (i == 0) ? 10000 : 5000);
             CloseHandle(threads[i]);
         }
     }

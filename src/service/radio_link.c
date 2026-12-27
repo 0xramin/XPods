@@ -28,6 +28,7 @@ typedef struct urb_queue {
     size_t head;
     size_t count;
     bool closed;
+    volatile LONG closing;
     HANDLE thread;
     wp_radio_link_t *owner;
 } urb_queue_t;
@@ -56,6 +57,7 @@ struct wp_radio_link {
     live_urb_t live[WP_MAX_LIVE_URBS];
 
     SRWLOCK qmap_lock;
+    bool queues_closed;
     urb_queue_t *queues[WP_MAX_PIPE_WORKERS];
     size_t queue_count;
 
@@ -107,6 +109,7 @@ struct wp_radio_link {
     HANDLE stop_ev;
     volatile LONG active_helpers;
     HANDLE helpers_done_ev;
+    bool leaked_worker;
 };
 
 static void find_hci_pipes(const uint8_t *c, size_t clen, uint8_t *out_ev, uint8_t *out_in, uint8_t *out_out) {
@@ -206,6 +209,7 @@ void wp_radio_link_close_socket(wp_radio_link_t *rl) {
 void wp_radio_link_set_removing(wp_radio_link_t *rl) {
     if (!rl) return;
     InterlockedExchange(&rl->removing, 1);
+    if (rl->stop_ev) SetEvent(rl->stop_ev);
     HANDLE fh = rl->dev ? wp_winusb_file_handle(rl->dev) : INVALID_HANDLE_VALUE;
     if (fh && fh != INVALID_HANDLE_VALUE) {
         CancelIoEx(fh, NULL);
@@ -481,6 +485,7 @@ static int control_transfer(wp_radio_link_t *rl, wp_urb_t *u, uint32_t *out_got,
     *out_got = 0;
     *out_data = NULL;
     *out_len = 0;
+    if (!u || !u->data || u->data_len < 8u) return WP_USBIP_EPROTO;
     const uint8_t *sp = u->data;
     uint8_t rt = sp[0];
     uint8_t req = sp[1];
@@ -684,19 +689,22 @@ static void execute_urb(wp_radio_link_t *rl, uint8_t pipe, wp_urb_t *u) {
         }
     } else {
         bool acl = (pipe == rl->acl_out);
-        if (acl && wp_hci_filter_windows_acl(rl->hci, u->data, u->data_len)) {
+        size_t send_len = u->data_len;
+        if (acl && wp_hci_filter_windows_acl(rl->hci, u->data, &send_len)) {
             got = (uint32_t)u->data_len;
-        } else if (acl && !wp_hci_reserve_out(rl->hci, u->data, u->data_len, urb_is_cancelled, u)) {
+        } else if (acl && !wp_hci_reserve_out(rl->hci, u->data, send_len, urb_is_cancelled, u)) {
             InterlockedExchange(&u->running, 0);
             live_take(rl, u->seq, true);
             wp_urb_free(u);
             return;
         } else {
-            int err = wp_winusb_write(iface, pipe, u->data, (uint32_t)u->data_len, &got);
+            int err = wp_winusb_write(iface, pipe, u->data, (uint32_t)send_len, &got);
             if (err != 0) {
-                if (acl) wp_hci_unreserve_out(rl->hci, u->data, u->data_len);
+                if (acl) wp_hci_unreserve_out(rl->hci, u->data, send_len);
                 note_error(rl, err);
                 status = wp_usbip_errno(err);
+            } else if (send_len != u->data_len) {
+                got = (uint32_t)u->data_len;
             }
         }
     }
@@ -755,8 +763,19 @@ static unsigned __stdcall pipe_worker_thread(void *arg) {
             BOOL woken = SleepConditionVariableSRW(&q->cv, &q->lock, dcount > 0 ? 50 : INFINITE, 0);
             if (!woken) break;
         }
-        if (q->count == 0 && q->closed) {
+        if (q->closed) {
+            wp_urb_t *drop[WP_URB_QUEUE_CAP];
+            size_t ndrop = 0;
+            while (q->count > 0 && ndrop < WP_URB_QUEUE_CAP) {
+                drop[ndrop++] = q->items[q->head];
+                q->head = (q->head + 1u) % WP_URB_QUEUE_CAP;
+                q->count--;
+            }
             ReleaseSRWLockExclusive(&q->lock);
+            for (size_t i = 0; i < ndrop; i++) {
+                if (!drop[i]->is_internal) live_take(rl, drop[i]->seq, true);
+                wp_urb_free(drop[i]);
+            }
             break;
         }
         wp_urb_t *u = NULL;
@@ -774,11 +793,18 @@ static unsigned __stdcall pipe_worker_thread(void *arg) {
 
         if (u->is_internal && q->pipe == 0) {
             for (int i = 0; i < 50; i++) {
+                if (InterlockedCompareExchange(&q->closing, 0, 0) != 0) break;
                 bool wait_win = (wp_hci_unanswered_ms(rl->hci) > 0 &&
                                  InterlockedCompareExchange64(&rl->commands_arrived, 0, 0) ==
                                  InterlockedCompareExchange64(&rl->commands_run, 0, 0));
                 if (!wait_win && !wp_hci_own_command_pending(rl->hci)) break;
-                Sleep(20);
+                if (rl->stop_ev) (void)WaitForSingleObject(rl->stop_ev, 20);
+                else Sleep(20);
+            }
+            if (InterlockedCompareExchange(&q->closing, 0, 0) != 0 ||
+                !rl->dev || !u->data || u->data_len < 10u) {
+                wp_urb_free(u);
+                break;
             }
             uint16_t op = wp_get_u16_le(u->data + 8);
             wp_hci_own_command_sent(rl->hci, op);
@@ -807,9 +833,22 @@ static unsigned __stdcall pipe_worker_thread(void *arg) {
             continue;
         }
 
-        while (u->held && wp_hci_call_audio_held(rl->hci)) Sleep(20);
+        while (u->held && wp_hci_call_audio_held(rl->hci) &&
+               InterlockedCompareExchange(&q->closing, 0, 0) == 0) {
+            if (rl->stop_ev) (void)WaitForSingleObject(rl->stop_ev, 20);
+            else Sleep(20);
+        }
         bool cmd = (q->pipe == 0 && u->data_len > 8u && u->data[0] == 0x20u);
-        for (int i = 0; cmd && wp_hci_own_command_pending(rl->hci) && i < 100; i++) Sleep(20);
+        for (int i = 0; cmd && wp_hci_own_command_pending(rl->hci) &&
+                        InterlockedCompareExchange(&q->closing, 0, 0) == 0 && i < 100; i++) {
+            if (rl->stop_ev) (void)WaitForSingleObject(rl->stop_ev, 20);
+            else Sleep(20);
+        }
+        if (InterlockedCompareExchange(&q->closing, 0, 0) != 0) {
+            live_take(rl, u->seq, true);
+            wp_urb_free(u);
+            break;
+        }
         if (cmd) InterlockedIncrement64(&rl->commands_run);
         if (InterlockedCompareExchange(&u->cancelled, 0, 0)) {
             live_take(rl, u->seq, true);
@@ -830,6 +869,10 @@ static unsigned __stdcall pipe_worker_thread(void *arg) {
 
 static urb_queue_t *get_queue(wp_radio_link_t *rl, uint8_t pipe) {
     AcquireSRWLockExclusive(&rl->qmap_lock);
+    if (rl->queues_closed) {
+        ReleaseSRWLockExclusive(&rl->qmap_lock);
+        return NULL;
+    }
     for (size_t i = 0; i < rl->queue_count; i++) {
         if (rl->queues[i]->pipe == pipe) {
             urb_queue_t *q = rl->queues[i];
@@ -1155,9 +1198,15 @@ wp_radio_link_t *wp_radio_link_create(SOCKET client, wp_winusb_dev_t *dev, wp_hc
     rl->stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     rl->helpers_done_ev = CreateEventW(NULL, TRUE, TRUE, NULL);
 
-    size_t clen = 0;
-    const uint8_t *cfg = wp_winusb_config_desc(dev, &clen);
-    find_hci_pipes(cfg, clen, &rl->event_pipe, &rl->acl_in, &rl->acl_out);
+    if (dev) {
+        size_t clen = 0;
+        const uint8_t *cfg = wp_winusb_config_desc(dev, &clen);
+        find_hci_pipes(cfg, clen, &rl->event_pipe, &rl->acl_in, &rl->acl_out);
+    } else {
+        rl->event_pipe = 0x81u;
+        rl->acl_in = 0x82u;
+        rl->acl_out = 0x02u;
+    }
     WP_LOG_INFO("radio", "HCI pipes: events 0x%02X, ACL in 0x%02X, ACL out 0x%02X",
                 rl->event_pipe, rl->acl_in, rl->acl_out);
     return rl;
@@ -1233,6 +1282,7 @@ void wp_radio_link_run(wp_radio_link_t *rl) {
             size_t dsz = (size_t)packets * 16u;
             uint8_t *desc = (uint8_t *)malloc(dsz);
             if (!desc || !wp_sock_read_exact(rl->client, desc, dsz)) { free(data); free(desc); break; }
+            if (ep > 15u) { free(data); free(desc); break; }
             wp_urb_t *iu = wp_urb_alloc();
             if (!iu) { free(data); free(desc); break; }
             iu->seq = seq;
@@ -1270,6 +1320,13 @@ void wp_radio_link_run(wp_radio_link_t *rl) {
             continue;
         }
 
+        if (ep > 15u) {
+            free(data);
+            size_t flen = 0;
+            uint8_t *frame = wp_usbip_ret(seq, WP_USBIP_EPIPE, 0, NULL, 0, &flen);
+            if (frame) { send_frame(rl, frame, flen); free(frame); }
+            continue;
+        }
         wp_urb_t *u = wp_urb_alloc();
         if (!u) { free(data); break; }
         u->seq = seq;
@@ -1303,6 +1360,7 @@ void wp_radio_link_run(wp_radio_link_t *rl) {
         }
     }
 
+    if (rl->stop_ev) SetEvent(rl->stop_ev);
     wp_hci_set_cmd_sender_active(rl->hci, false);
     wp_hci_set_sender_active(rl->hci, false);
     wp_radio_link_close_socket(rl);
@@ -1336,39 +1394,74 @@ void wp_radio_link_run(wp_radio_link_t *rl) {
     wp_iso_close(vo);
     for (size_t i = 0; i < nclose; i++) wp_iso_close(to_close[i]);
 
-    if (!InterlockedCompareExchange(&rl->removing, 0, 0) &&
+    if (rl->dev && !InterlockedCompareExchange(&rl->removing, 0, 0) &&
         !InterlockedCompareExchange(&rl->lost, 0, 0)) {
         size_t if_cnt = wp_winusb_iface_count(rl->dev);
         for (size_t i = 1; i < if_cnt; i++) wp_winusb_set_alternate(rl->dev, (int)i, 0);
     }
 
+    urb_queue_t *local_q[WP_MAX_PIPE_WORKERS];
+    size_t local_cnt = 0;
     AcquireSRWLockExclusive(&rl->qmap_lock);
-    for (size_t i = 0; i < rl->queue_count; i++) {
-        urb_queue_t *q = rl->queues[i];
+    rl->queues_closed = true;
+    local_cnt = rl->queue_count;
+    for (size_t i = 0; i < local_cnt; i++) {
+        local_q[i] = rl->queues[i];
+        rl->queues[i] = NULL;
+    }
+    rl->queue_count = 0;
+    for (size_t i = 0; i < local_cnt; i++) {
+        urb_queue_t *q = local_q[i];
+        InterlockedExchange(&q->closing, 1);
         AcquireSRWLockExclusive(&q->lock);
         q->closed = true;
         WakeAllConditionVariable(&q->cv);
         ReleaseSRWLockExclusive(&q->lock);
-        if (q->pipe != 0) {
-            void *ih = NULL;
-            if (wp_winusb_pipe_iface(rl->dev, q->pipe, &ih)) wp_winusb_abort(ih, q->pipe);
-        }
     }
-    HANDLE fh = rl->dev ? wp_winusb_file_handle(rl->dev) : INVALID_HANDLE_VALUE;
-    if (fh && fh != INVALID_HANDLE_VALUE) CancelIoEx(fh, NULL);
-    for (size_t i = 0; i < rl->queue_count; i++) {
-        urb_queue_t *q = rl->queues[i];
-        if (q->thread) {
-            WaitForSingleObject(q->thread, 2000);
-            CloseHandle(q->thread);
-        }
-        for (size_t k = 0; k < q->count; k++) {
-            wp_urb_free(q->items[(q->head + k) % WP_URB_QUEUE_CAP]);
-        }
-        free(q);
-    }
-    rl->queue_count = 0;
     ReleaseSRWLockExclusive(&rl->qmap_lock);
+
+    HANDLE fh = rl->dev ? wp_winusb_file_handle(rl->dev) : INVALID_HANDLE_VALUE;
+    for (size_t i = 0; i < local_cnt; i++) {
+        if (rl->dev && local_q[i]->pipe != 0) {
+            void *ih = NULL;
+            if (wp_winusb_pipe_iface(rl->dev, local_q[i]->pipe, &ih)) {
+                wp_winusb_abort(ih, local_q[i]->pipe);
+            }
+        }
+    }
+    if (fh && fh != INVALID_HANDLE_VALUE) CancelIoEx(fh, NULL);
+
+    for (size_t i = 0; i < local_cnt; i++) {
+        urb_queue_t *q = local_q[i];
+        bool exited = true;
+        if (q->thread) {
+            exited = false;
+            for (int attempt = 0; attempt < 16; attempt++) {
+                if (WaitForSingleObject(q->thread, 500) == WAIT_OBJECT_0) {
+                    exited = true;
+                    break;
+                }
+                if (rl->dev && q->pipe != 0) {
+                    void *ih = NULL;
+                    if (wp_winusb_pipe_iface(rl->dev, q->pipe, &ih)) wp_winusb_abort(ih, q->pipe);
+                }
+                if (fh && fh != INVALID_HANDLE_VALUE) CancelIoEx(fh, NULL);
+            }
+            CloseHandle(q->thread);
+            q->thread = NULL;
+        }
+        if (exited) {
+            for (size_t k = 0; k < q->count; k++) {
+                wp_urb_t *du = q->items[(q->head + k) % WP_URB_QUEUE_CAP];
+                if (!du->is_internal) live_take(rl, du->seq, true);
+                wp_urb_free(du);
+            }
+            free(q);
+        } else {
+            WP_LOG_WARN("radio", "pipe 0x%02X worker still blocked on teardown; preserving queue to prevent UAF", q->pipe);
+            rl->leaked_worker = true;
+        }
+    }
 }
 
 void wp_radio_link_destroy(wp_radio_link_t *rl) {
@@ -1377,8 +1470,12 @@ void wp_radio_link_destroy(wp_radio_link_t *rl) {
     wp_radio_link_close_socket(rl);
     if (rl->helpers_done_ev) {
         WaitForSingleObject(rl->helpers_done_ev, 5000);
-        CloseHandle(rl->helpers_done_ev);
     }
+    if (rl->leaked_worker) {
+        WP_LOG_WARN("radio", "preserving radio link after leaked worker to prevent UAF");
+        return;
+    }
+    if (rl->helpers_done_ev) CloseHandle(rl->helpers_done_ev);
     if (rl->stop_ev) CloseHandle(rl->stop_ev);
     free(rl);
 }

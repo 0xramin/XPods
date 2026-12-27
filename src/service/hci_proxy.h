@@ -59,7 +59,7 @@ void wp_hci_feed_acl(wp_hci_proxy_t *p, const uint8_t *data, size_t len);
 size_t wp_hci_take(wp_hci_proxy_t *p, bool events, uint8_t *dest, size_t cap, bool *out_ended);
 void wp_hci_put_back(wp_hci_proxy_t *p, bool events, const uint8_t *data, size_t len, bool ended);
 
-bool wp_hci_filter_windows_acl(wp_hci_proxy_t *p, const uint8_t *packets, size_t len);
+bool wp_hci_filter_windows_acl(wp_hci_proxy_t *p, uint8_t *packets, size_t *len_inout);
 bool wp_hci_reserve_out(wp_hci_proxy_t *p, const uint8_t *packets, size_t len, bool (*cancelled)(void *ctx), void *ctx);
 bool wp_hci_try_reserve_own(wp_hci_proxy_t *p, const wp_hci_fragment_t *frags, size_t count);
 void wp_hci_unreserve_out(wp_hci_proxy_t *p, const uint8_t *packets, size_t len);

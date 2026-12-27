@@ -154,6 +154,20 @@ static void test_device_state(void) {
     CHECK(wp_ds_set_battery(&s2, WP_AAP_COMP_LEFT, bl2));
     CHECK(wp_ds_display_battery(&s2, WP_BAT_SLOT_LEFT).percent == 85);
 
+    /* Transient 0xFF/disconnected battery during bud handover keeps last known % while bud is in ear */
+    wp_ds_set_primary_pod(&s2, WP_AAP_COMP_RIGHT, true);
+    s2.has_primary_ear = true;
+    s2.primary_ear = WP_EAR_IN_EAR;
+    s2.has_secondary_ear = true;
+    s2.secondary_ear = WP_EAR_IN_EAR;
+    wp_battery_t bl_missing = { false, 0, WP_BAT_DISCONNECTED };
+    CHECK(wp_ds_set_battery(&s2, WP_AAP_COMP_LEFT, bl_missing));
+    CHECK(wp_ds_display_battery(&s2, WP_BAT_SLOT_LEFT).has_percent);
+    CHECK(wp_ds_display_battery(&s2, WP_BAT_SLOT_LEFT).percent == 85);
+    /* Once bud is back in case, missing battery displays as unknown again */
+    s2.secondary_ear = WP_EAR_IN_CASE;
+    CHECK(!wp_ds_display_battery(&s2, WP_BAT_SLOT_LEFT).has_percent);
+
     /* GetPodSettings merges fallback */
     wp_pod_settings_t merged;
     wp_ds_get_pod_settings(&s, &fb, &merged);

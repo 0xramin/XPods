@@ -53,6 +53,9 @@ void wp_device_state_carry_over(wp_device_state_t *s, const wp_device_state_t *p
     s->is_carry_over = true;
     for (int i = 0; i < 4; i++) {
         s->carry_batteries[i] = wp_ds_display_battery(previous, i);
+        if (s->carry_batteries[i].has_percent) {
+            s->last_known_batteries[i] = s->carry_batteries[i];
+        }
     }
     s->has_carry_left_ear = wp_ds_display_left_ear(previous, &s->carry_left_ear);
     s->has_carry_right_ear = wp_ds_display_right_ear(previous, &s->carry_right_ear);
@@ -133,6 +136,9 @@ bool wp_ds_set_battery(wp_device_state_t *s, uint8_t component, wp_battery_t bat
         case WP_AAP_COMP_LEFT:      slot = WP_BAT_SLOT_LEFT; break;
         case WP_AAP_COMP_CASE:      slot = WP_BAT_SLOT_CASE; break;
         default: return false;
+    }
+    if (battery.has_percent) {
+        s->last_known_batteries[slot] = battery;
     }
     bool first = !s->battery_reported;
     s->battery_reported = true;
@@ -354,7 +360,21 @@ wp_battery_t wp_ds_display_battery(const wp_device_state_t *s, int slot) {
     wp_battery_t empty = { false, 0, WP_BAT_UNKNOWN };
     if (slot < 0 || slot >= 4) return empty;
     if (s->battery_reported || !s->is_carry_over) {
-        return s->batteries[slot];
+        wp_battery_t cur = s->batteries[slot];
+        if (!cur.has_percent &&
+            (slot == WP_BAT_SLOT_LEFT || slot == WP_BAT_SLOT_RIGHT) &&
+            s->last_known_batteries[slot].has_percent) {
+            wp_ear_status_t ear = WP_EAR_UNKNOWN;
+            bool has_ear = (slot == WP_BAT_SLOT_LEFT)
+                ? wp_ds_get_left_ear(s, &ear)
+                : wp_ds_get_right_ear(s, &ear);
+            if (has_ear && (ear == WP_EAR_IN_EAR || ear == WP_EAR_OUT_OF_EAR)) {
+                wp_battery_t fb = s->last_known_batteries[slot];
+                fb.status = WP_BAT_DISCHARGING;
+                return fb;
+            }
+        }
+        return cur;
     }
     return s->carry_batteries[slot];
 }

@@ -21,7 +21,7 @@ bool wp_engine_restore_native(void);
 
 wp_engine_t *wp_engine_create(void);
 void wp_engine_start(wp_engine_t *e);
-void wp_engine_stop(wp_engine_t *e, bool restore_native);
+void wp_engine_stop(wp_engine_t *e, bool restore_native, bool os_shutdown);
 void wp_engine_destroy(wp_engine_t *e);
 
 void wp_engine_on_suspend(wp_engine_t *e);

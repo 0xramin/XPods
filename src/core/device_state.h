@@ -185,6 +185,7 @@ typedef struct wp_device_state {
     uint8_t media_assist[WP_DS_MEDIA_ASSIST_LEN];
 
     wp_battery_t batteries[4];
+    wp_battery_t last_known_batteries[4];
     bool battery_reported;
 
     uint8_t primary_pod;

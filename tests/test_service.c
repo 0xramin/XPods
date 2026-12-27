@@ -5,6 +5,7 @@
 #include "service/hci_proxy.h"
 #include "service/usbip.h"
 #include "service/winusb_io.h"
+#include "service/radio_link.h"
 #include "xpods_native.h"
 #include <cui/cui.h>
 #include <cui/cui_render.h>
@@ -122,6 +123,36 @@ static void test_hci_proxy(void) {
     CHECK(wp_hci_link_exists(p, 0x0042), "ACL handle tracked");
     CHECK(wp_hci_acl_up(p, 0x665544332211ULL), "ACL address tracked");
 
+    /* Inbound L2CAP Connection Request for SDP (PSM 0x0001, SCID 0x0104) */
+    uint8_t sdp_conn[16] = {
+        0x42, 0x20, 0x0C, 0x00, /* HCI handle 0x0042, PB=2, len=12 */
+        0x08, 0x00, 0x01, 0x00, /* L2CAP len=8, CID=0x0001 (signaling) */
+        0x02, 0x06, 0x04, 0x00, /* ConnReq, id=6, len=4 */
+        0x01, 0x00, 0x04, 0x01  /* PSM=0x0001 (SDP), SCID=0x0104 */
+    };
+    wp_hci_feed_acl(p, sdp_conn, sizeof(sdp_conn));
+    n = wp_hci_take(p, false, out, sizeof(out), &ended);
+    CHECK(n == sizeof(sdp_conn), "SDP ConnReq forwarded to Windows");
+
+    /* Bloated Windows 0x1200 SDP response with duplicate records + continuation state */
+    uint8_t bloated_sdp[82] = {
+        0x42, 0x00, 0x4E, 0x00, /* HCI handle 0x0042, len=78 */
+        0x4A, 0x00, 0x04, 0x01, /* L2CAP len=74, CID=0x0104 */
+        0x07, 0x00, 0x01, 0x00, 0x45, 0x00, 0x40, 0x36, 0x01, 0x04,
+        0x35, 0x18, 0x09, 0x02, 0x01, 0x09, 0x00, 0x06, 0x09, 0x02, 0x02, 0x09, 0x00, 0x01,
+        0x09, 0x02, 0x03, 0x09, 0x0A, 0x00, 0x09, 0x02, 0x05, 0x09, 0x00, 0x01,
+        0x35, 0x18, 0x09, 0x02, 0x01, 0x09, 0x00, 0x06, 0x09, 0x02, 0x02, 0x09, 0x00, 0x01,
+        0x09, 0x02, 0x03, 0x09, 0x0A, 0x00, 0x09, 0x02, 0x05, 0x09, 0x00, 0x01,
+        0x35, 0x18, 0x09, 0x02, 0x01, 0x09, 0x00, 0x06, 0x09, 0x02, 0x1A, 0x43
+    };
+    size_t sdp_len = sizeof(bloated_sdp);
+    bool dropped = wp_hci_filter_windows_acl(p, bloated_sdp, &sdp_len);
+    CHECK(!dropped, "deduped SDP response is sent, not dropped");
+    CHECK(sdp_len == 44u, "deduped SDP HCI packet shrunk to 44 bytes");
+    CHECK(bloated_sdp[2] == 40u && bloated_sdp[4] == 36u, "HCI and L2CAP lengths updated");
+    CHECK(bloated_sdp[8] == 0x07u && bloated_sdp[12] == 0x1Fu && bloated_sdp[14] == 0x1Cu, "SDP header lengths updated");
+    CHECK(bloated_sdp[15] == 0x35u && bloated_sdp[16] == 0x1Au && bloated_sdp[43] == 0x00u, "single record + zero continuation");
+
     /* Disconnection Complete */
     uint8_t disc[6] = { 0x05, 0x04, 0x00, 0x42, 0x00, 0x13 };
     wp_hci_feed_events(p, disc, sizeof(disc), true);
@@ -211,6 +242,18 @@ static void test_security_and_refcount_regressions(void) {
     CHECK(err2 == err && ch == NULL, "second open after cancel is not busy");
     CloseHandle(cancel);
     wp_hci_destroy(p);
+
+    /* 4. radio_link teardown drains pending EP0 worker and rejects post-close enqueues. */
+    wp_hci_proxy_t *p2 = wp_hci_create(&cbs);
+    CHECK(p2 != NULL, "hci create for radio_link teardown test");
+    wp_radio_link_t *rl = wp_radio_link_create(INVALID_SOCKET, NULL, p2, NULL, NULL);
+    CHECK(rl != NULL, "radio_link create with NULL dev");
+    const uint8_t hci_reset[3] = { 0x03u, 0x0Cu, 0x00u };
+    wp_radio_link_send_own_cmd(rl, hci_reset, sizeof(hci_reset));
+    wp_radio_link_run(rl);
+    wp_radio_link_send_own_cmd(rl, hci_reset, sizeof(hci_reset));
+    wp_radio_link_destroy(rl);
+    wp_hci_destroy(p2);
     printf("[PASS] security_and_refcount_regressions\n");
 }
 

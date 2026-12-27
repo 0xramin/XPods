@@ -108,10 +108,64 @@ void hci_avdtp_note_inbound_sig(wp_hci_proxy_t *p, wp_hci_link_t *link, const ui
             }
         } else if (code == 0x02u && wp_get_u16_le(d) == WP_AVDTP_PSM) {
             u16_set_add(link->avdtp_incoming, WP_MAX_U16_SET, wp_get_u16_le(d + 2));
+        } else if (code == 0x02u && wp_get_u16_le(d) == 0x0001u) {
+            link->sdp_remote = wp_get_u16_le(d + 2);
+        } else if ((code == 0x06u || code == 0x07u) && wp_get_u16_le(d + 2) == link->sdp_remote) {
+            link->sdp_remote = 0;
         } else {
             hci_voice_note_inbound_rfcomm(p, link, code, id, d, dlen);
         }
     }
+}
+
+/* Windows BTHPORT leaks duplicate 0x1200 PnP SDP records across radio restarts.
+ * Once the bloated list exceeds AirPods' 64-byte MaximumAttributeByteCount,
+ * Windows appends a ContinuationState that AirPods refuse, triggering an infinite
+ * SDP retry loop (~20/sec) that starves AVDTP/HFP/AAP and drops ACL (reason 0x13).
+ * Deduplicate repeated consecutive records in place so ContinuationState becomes 0. */
+static bool try_dedup_sdp_response(uint8_t *sdp, size_t dlen, size_t *out_dlen) {
+    if (dlen < 16u || sdp[0] != 0x07u) return false;
+    uint16_t param_len = (uint16_t)(((uint16_t)sdp[3] << 8) | sdp[4]);
+    if ((size_t)param_len + 5u != dlen) return false;
+    uint16_t attr_len = (uint16_t)(((uint16_t)sdp[5] << 8) | sdp[6]);
+    size_t cont_off = 7u + (size_t)attr_len;
+    if (attr_len < 10u || cont_off >= dlen) return false;
+    uint8_t cont_len = sdp[cont_off];
+    if (cont_len == 0u || cont_off + 1u + (size_t)cont_len != dlen) return false;
+
+    size_t outer_hdr = 0;
+    if (sdp[7] == 0x35u) outer_hdr = 2u;
+    else if (sdp[7] == 0x36u) outer_hdr = 3u;
+    else return false;
+    if ((size_t)attr_len <= outer_hdr + 2u) return false;
+
+    const uint8_t *inner = sdp + 7u + outer_hdr;
+    size_t avail = (size_t)attr_len - outer_hdr;
+    if (inner[0] != 0x35u) return false;
+    size_t rec_len = 2u + (size_t)inner[1];
+    if (rec_len < 6u || rec_len > 60u || rec_len + 6u > avail) return false;
+
+    size_t tail = avail - rec_len;
+    size_t cmp = (tail < rec_len) ? tail : rec_len;
+    if (memcmp(inner, inner + rec_len, cmp) != 0) return false;
+
+    size_t new_attr_len = 2u + rec_len;
+    size_t new_param_len = 2u + new_attr_len + 1u;
+    size_t new_dlen = 5u + new_param_len;
+    if (new_attr_len > (size_t)attr_len || new_dlen >= dlen) return false;
+
+    uint8_t rec_copy[64];
+    memcpy(rec_copy, inner, rec_len);
+    sdp[3] = (uint8_t)((new_param_len >> 8) & 0xFFu);
+    sdp[4] = (uint8_t)(new_param_len & 0xFFu);
+    sdp[5] = (uint8_t)((new_attr_len >> 8) & 0xFFu);
+    sdp[6] = (uint8_t)(new_attr_len & 0xFFu);
+    sdp[7] = 0x35u;
+    sdp[8] = (uint8_t)rec_len;
+    memcpy(sdp + 9, rec_copy, rec_len);
+    sdp[9 + rec_len] = 0x00u;
+    *out_dlen = new_dlen;
+    return true;
 }
 
 static bool on_windows_packet(wp_hci_proxy_t *p, wp_hci_link_t *link, int pb, const uint8_t *payload, size_t len) {
@@ -194,8 +248,37 @@ static void complete_cb(void *ctx, int handle, int pb, const uint8_t *payload, s
     complete_dropped((wp_hci_proxy_t *)ctx, handle);
 }
 
-bool wp_hci_filter_windows_acl(wp_hci_proxy_t *p, const uint8_t *packets, size_t len) {
+bool wp_hci_filter_windows_acl(wp_hci_proxy_t *p, uint8_t *packets, size_t *len_inout) {
+    size_t len = len_inout ? *len_inout : 0u;
     AcquireSRWLockExclusive(&p->gate);
+    if (packets && len >= 12u) {
+        size_t hci_plen = (size_t)wp_get_u16_le(packets + 2);
+        int pb = (packets[1] >> 4) & 3;
+        if (pb != 1 && 4u + hci_plen == len && hci_plen >= 8u) {
+            int handle = (int)(wp_get_u16_le(packets) & 0x0FFFu);
+            wp_hci_link_t *link = hci_find_link_by_handle(p, handle);
+            uint16_t l2_len = wp_get_u16_le(packets + 4);
+            uint16_t cid = wp_get_u16_le(packets + 6);
+            if (link && link->sdp_remote != 0 && cid == link->sdp_remote &&
+                (size_t)l2_len + 4u == hci_plen) {
+                size_t new_dlen = 0;
+                if (try_dedup_sdp_response(packets + 8, (size_t)l2_len, &new_dlen)) {
+                    wp_put_u16_le(packets + 4, (uint16_t)new_dlen);
+                    wp_put_u16_le(packets + 2, (uint16_t)(4u + new_dlen));
+                    *len_inout = 8u + new_dlen;
+                    if (!link->sdp_dedup_logged) {
+                        char mac[13];
+                        wp_format_mac_compact(link->address, mac);
+                        WP_LOG_INFO("sdp", "%s: deduplicated Windows SDP response (%u -> %zu bytes)",
+                                    mac, (unsigned)l2_len, new_dlen);
+                        link->sdp_dedup_logged = true;
+                    }
+                    ReleaseSRWLockExclusive(&p->gate);
+                    return false;
+                }
+            }
+        }
+    }
     filter_ctx_t fc = { p, false, true };
     hci_for_each_packet(packets, len, filter_cb, &fc);
     if (!fc.any || !fc.drop) {

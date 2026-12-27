@@ -38,10 +38,10 @@ static DWORD WINAPI service_ctrl_handler(DWORD ctrl, DWORD event_type, LPVOID ev
     (void)event_data; (void)ctx;
     switch (ctrl) {
     case SERVICE_CONTROL_STOP:
-        report_status(SERVICE_STOP_PENDING, NO_ERROR, 30000);
+        report_status(SERVICE_STOP_PENDING, NO_ERROR, 45000);
         WP_LOG_INFO("service", "stop");
         if (g_engine) {
-            wp_engine_stop(g_engine, !wp_engine_get_keep_adapter_on_stop());
+            wp_engine_stop(g_engine, !wp_engine_get_keep_adapter_on_stop(), false);
             wp_engine_destroy(g_engine);
             g_engine = NULL;
         }
@@ -52,7 +52,7 @@ static DWORD WINAPI service_ctrl_handler(DWORD ctrl, DWORD event_type, LPVOID ev
         report_status(SERVICE_STOP_PENDING, NO_ERROR, 15000);
         WP_LOG_INFO("service", "shutdown");
         if (g_engine) {
-            wp_engine_stop(g_engine, false);
+            wp_engine_stop(g_engine, false, true);
             wp_engine_destroy(g_engine);
             g_engine = NULL;
         }

@@ -274,7 +274,7 @@ void wp_usbip_detach(int port) {
     get_usbip_exe(exe);
     swprintf(cmd, WP_ARRAY_LEN(cmd), L"\"%s\" detach -p %d", exe, port);
     char out[256];
-    DWORD code = run_cmd_capture(exe, cmd, 15000, out, sizeof(out));
+    DWORD code = run_cmd_capture(exe, cmd, 8000, out, sizeof(out));
     WP_LOG_INFO("usbip", "detach port %d: exit %lu %s", port, code, out);
 }
 
@@ -283,7 +283,7 @@ void wp_usbip_stop_reconnect(wp_usbip_server_t *srv, const char *bus_id) {
     get_usbip_exe(exe);
     swprintf(cmd, WP_ARRAY_LEN(cmd), L"\"%s\" -t %d attach -r 127.0.0.1 -b %S --stop", exe, srv->port, bus_id);
     char out[256];
-    DWORD code = run_cmd_capture(exe, cmd, 15000, out, sizeof(out));
+    DWORD code = run_cmd_capture(exe, cmd, 5000, out, sizeof(out));
     WP_LOG_INFO("usbip", "stop reconnect %s: exit %lu %s", bus_id, code, out);
 }
 

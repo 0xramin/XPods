@@ -1268,9 +1268,10 @@ static LRESULT CALLBACK cui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDBLCLK:
     case WM_LBUTTONDOWN:
         if (w->anim_out) return 0;
-        if (w->kind == WP_WIN_MAIN) SetCapture(hwnd);
+        SetCapture(hwnd);
         cui_input_mouse_move(w->ui, (float)(GET_X_LPARAM(lp) - w->pad_l) / w->scale,
                              (float)(GET_Y_LPARAM(lp) - w->pad_t) / w->scale);
+        if (w->dirty_input) on_input_render(w);
         cui_input_mouse_button(w->ui, CUI_MOUSE_LEFT, true);
         on_input_render(w);
         return 0;

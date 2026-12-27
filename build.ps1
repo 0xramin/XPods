@@ -4,7 +4,7 @@ param(
     [switch]$SkipNative,
     [switch]$SkipInstaller,
     [switch]$SkipTests,
-    [string]$Version = '1.0.1'
+    [string]$Version = '1.0.2'
 )
 $ErrorActionPreference = 'Stop'
 

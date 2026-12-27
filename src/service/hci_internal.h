@@ -220,6 +220,9 @@ struct wp_hci_link {
     bool a2dp_restart;
     bool dropping_pdu;
 
+    uint16_t sdp_remote;
+    bool sdp_dedup_logged;
+
     uint8_t next_id;
     wp_hci_req_t reqs[WP_MAX_PENDING_REQS];
 };

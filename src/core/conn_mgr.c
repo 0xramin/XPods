@@ -11,6 +11,7 @@
 
 #define MAX_LISTENERS        8
 #define DISCONNECT_TIMEOUT_MS 3000u
+#define CONNECT_TIMEOUT_MS    10000u
 #define SLOW_RETRY_MS        30000u
 #define NO_REPORT_SESSIONS   3
 #define HF_SETTLE_MS         10000u
@@ -88,6 +89,8 @@ struct wp_conn_mgr {
 
     HANDLE link_down_ev;
     uint64_t link_down_addr;
+    HANDLE link_up_ev;
+    uint64_t link_up_addr;
     HANDLE disc_done_ev;
     uint64_t disc_addr;
     HANDLE stop_ev;
@@ -723,13 +726,13 @@ static unsigned __stdcall cm_worker_proc(void *param) {
 
 static void on_bt_link_changed(void *ctx, uint64_t addr, bool up) {
     wp_conn_mgr_t *cm = (wp_conn_mgr_t *)ctx;
-    if (!up) {
-        EnterCriticalSection(&cm->idle_lock);
-        if (cm->link_down_addr == addr && cm->link_down_ev) {
-            SetEvent(cm->link_down_ev);
-        }
-        LeaveCriticalSection(&cm->idle_lock);
+    EnterCriticalSection(&cm->idle_lock);
+    if (!up && cm->link_down_addr == addr && cm->link_down_ev) {
+        SetEvent(cm->link_down_ev);
+    } else if (up && cm->link_up_addr == addr && cm->link_up_ev) {
+        SetEvent(cm->link_up_ev);
     }
+    LeaveCriticalSection(&cm->idle_lock);
     emit_link_changed(cm, addr, up);
     emit_devices_changed(cm);
     enqueue_job(cm, CM_JOB_LINK, addr, WP_SESSION_END_CLOSED, WP_SESSION_INITIALIZING, 0);
@@ -753,6 +756,7 @@ wp_conn_mgr_t *wp_conn_mgr_create(wp_settings_t *settings) {
     InitializeCriticalSection(&cm->q_lock);
     InitializeConditionVariable(&cm->q_cv);
     cm->link_down_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    cm->link_up_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     cm->disc_done_ev = CreateEventW(NULL, TRUE, TRUE, NULL);
     cm->stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
 
@@ -808,6 +812,7 @@ void wp_conn_mgr_destroy(wp_conn_mgr_t *cm) {
     free(cm->retries);
     free(cm->idles);
     CloseHandle(cm->link_down_ev);
+    if (cm->link_up_ev) CloseHandle(cm->link_up_ev);
     CloseHandle(cm->disc_done_ev);
     if (cm->stop_ev) CloseHandle(cm->stop_ev);
     DeleteCriticalSection(&cm->q_lock);
@@ -942,19 +947,57 @@ bool wp_conn_mgr_get_shown_state(wp_conn_mgr_t *cm, uint64_t *out_addr, wp_devic
 }
 
 bool wp_conn_mgr_connect(wp_conn_mgr_t *cm, uint64_t addr) {
-    if (!cm) return false;
+    if (!cm || addr == 0) return false;
     wp_aap_session_t *detached = NULL;
     uint64_t detached_addr = 0;
     EnterCriticalSection(&cm->gate);
-    bool ok = false;
-    if (!cm->disposed) {
-        set_idle(cm, addr, WP_IDLE_NONE, "user connect");
-        if (cm->session && wp_aap_session_address(cm->session) == addr) {
-            ok = true;
-        } else if (wp_bt_link_is_up(cm->link, addr)) {
-            if (cm->session) detached = detach_locked(cm, "switch", &detached_addr);
-            ok = attach_locked(cm, addr, "user", true);
+    if (cm->disposed) {
+        LeaveCriticalSection(&cm->gate);
+        return false;
+    }
+    remove_retry_locked(cm, addr);
+    set_idle(cm, addr, WP_IDLE_NONE, "user connect");
+    if (cm->session && wp_aap_session_address(cm->session) == addr) {
+        LeaveCriticalSection(&cm->gate);
+        return true;
+    }
+    bool link_up = wp_bt_link_is_up(cm->link, addr);
+    if (!link_up) {
+        EnterCriticalSection(&cm->idle_lock);
+        cm->link_up_addr = addr;
+        if (cm->link_up_ev) ResetEvent(cm->link_up_ev);
+        LeaveCriticalSection(&cm->idle_lock);
+        LeaveCriticalSection(&cm->gate);
+
+        int32_t hr = wpn_bt_connect_audio(addr);
+        char mac[13];
+        wp_mac_format(addr, mac);
+        WP_LOG_INFO("conn", "user connect audio %s: hr=0x%08X", mac, (unsigned)hr);
+        if (hr >= 0 && !wp_bt_link_is_up(cm->link, addr) && cm->link_up_ev) {
+            HANDLE waits[2] = { cm->link_up_ev, cm->stop_ev };
+            DWORD cnt = cm->stop_ev ? 2u : 1u;
+            WaitForMultipleObjects(cnt, waits, FALSE, CONNECT_TIMEOUT_MS);
         }
+
+        EnterCriticalSection(&cm->idle_lock);
+        if (cm->link_up_addr == addr) cm->link_up_addr = 0;
+        LeaveCriticalSection(&cm->idle_lock);
+
+        EnterCriticalSection(&cm->gate);
+        if (cm->disposed) {
+            LeaveCriticalSection(&cm->gate);
+            return false;
+        }
+        if (cm->session && wp_aap_session_address(cm->session) == addr) {
+            LeaveCriticalSection(&cm->gate);
+            return true;
+        }
+        link_up = wp_bt_link_is_up(cm->link, addr);
+    }
+    bool ok = false;
+    if (link_up) {
+        if (cm->session) detached = detach_locked(cm, "switch", &detached_addr);
+        ok = attach_locked(cm, addr, "user", true);
     }
     LeaveCriticalSection(&cm->gate);
     finish_detach(cm, detached, detached_addr);
